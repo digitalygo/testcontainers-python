@@ -23,6 +23,10 @@ against complete readback, delayed visibility, or a change to each known
 field (also with Name omitted but both ownership labels present). A complete matching
 inspect seals the fingerprint. An incomplete inspect cannot authorize DELETE
 or retire the intent, even if a known field appears to conflict.
+VOLUME_NAMES varies the labelled 201 name and one known Driver or Id change.
+Only an exact name permits create. Missing or malformed names allow recovery
+by matching inspect; a different name rules out both targets permanently.
+test_volume_reply_name replays _Ledger.create, reconciliation and EOF cleanup.
 """
 
 import secrets
@@ -65,6 +69,24 @@ PARTIAL_VOLUMES = tuple(
     if changed not in missing
     for missing_name in ((False, True) if changed else (False,))
 )
+
+
+VOLUME_NAMES = tuple(product((..., None, [1], 0, "", *NAMES), (None, "Driver", "Id")))
+
+
+def volume_name_model(name: object, changed: str | None) -> tuple[bool, list[str]]:
+    confirmed = name == NAMES[0] and changed is None
+    recoverable = not isinstance(name, str) or not name
+    deleted = [NAMES[0]] if confirmed or (recoverable and changed is None) else []
+    return confirmed, deleted
+
+
+def test_model_volume_name() -> None:
+    for name, changed in VOLUME_NAMES:
+        confirmed, deleted = volume_name_model(name, changed)
+        assert confirmed == (name == NAMES[0] and bool(deleted))
+        assert set(deleted) <= {NAMES[0]}
+        assert bool(deleted) == (changed is None and name != NAMES[1])
 
 
 def test_model_partial_volume() -> None:
@@ -244,6 +266,37 @@ def test_partial_volume(
     api.ledger.cleanup()
     assert api.deleted == ([name] if cleanup[-1] == "owned" else [])
     assert bool(api.objects) == (event in ("foreign", "changed", "replaced"))
+
+
+@pytest.mark.parametrize("name,changed", VOLUME_NAMES)
+def test_volume_reply_name(name: object, changed: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Named(AllocationDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            if method != "POST":
+                assert path == f"/volumes/{NAMES[0]}" + ("/json" if method == "GET" else "")
+            reply = super().request(method, path, **kwargs)
+            if method == "POST":
+                current = reply.json()
+                current["Id"] = "original"
+                result = {k: current[k] for k in ("Labels", "Driver", "Id")}
+                if name is not ...:
+                    result["Name"] = name
+                if changed:
+                    current[changed] = "different"
+                return Reply(result, 201)
+            return reply
+
+    api = Named("volume", ("success", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    confirmed, deleted = volume_name_model(name, changed)
+    if confirmed:
+        assert api.ledger.create("volume", None, {}) == api.objects[NAMES[0]]
+    else:
+        with pytest.raises(PodmanError):
+            api.ledger.create("volume", None, {})
+    api.ledger.cleanup()
+    assert api.deleted == deleted
+    assert api.ledger.intents[0].verified == bool(deleted)
 
 
 @pytest.mark.parametrize("changed", ["Driver", "Id"])

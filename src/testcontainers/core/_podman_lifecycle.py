@@ -128,6 +128,7 @@ class _Intent:
     identity: str = ""
     fingerprint: dict[str, Any] = field(default_factory=dict)
     verified: bool = False
+    volume_name_conflict: bool = False
 
     @property
     def path(self) -> str:
@@ -157,17 +158,24 @@ class _Intent:
                 raise PodmanError("Incomplete Libpod volume inspect")
 
     def _matches_volume(self, data: dict[str, Any], provisional: bool) -> bool:
-        if "Name" in data and data["Name"] != self.name:
+        if self.volume_name_conflict:
+            return False
+        name = data.get("Name")
+        if isinstance(name, str) and name and name != self.name:
+            # A contradictory create reply cannot be repaired by inspecting the
+            # requested name. Never redirect cleanup to the returned name either.
+            if provisional:
+                self.volume_name_conflict = True
             return False
         if provisional:
-            # Both ownership labels bind a truncated reply to this request. Save
-            # positive constraints even if the reply cannot confirm the name.
+            # Both ownership labels bind the facts even when the name is absent
+            # or malformed. Only an exact name can confirm the create reply.
             if self.verified:
                 return False
             self.fingerprint = {"Labels": data["Labels"], **_volume_facts(data)}
             if any(k in data and k not in self.fingerprint for k in _VOLUME_OPTIONAL):
                 raise PodmanError("Invalid Libpod volume create identity")
-            return "Name" in data
+            return name == self.name
         fingerprint = _volume_identity(data, self.name)
         # A truncated 201 can constrain the first inspect, not define its full shape.
         expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
