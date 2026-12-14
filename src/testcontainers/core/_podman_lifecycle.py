@@ -128,7 +128,7 @@ class _Intent:
     identity: str = ""
     fingerprint: dict[str, Any] = field(default_factory=dict)
     verified: bool = False
-    volume_name_conflict: bool = False
+    create_name_conflict: bool = False
 
     @property
     def path(self) -> str:
@@ -157,25 +157,28 @@ class _Intent:
             if not required.issubset(_volume_facts(data)):
                 raise PodmanError("Incomplete Libpod volume inspect")
 
-    def _matches_volume(self, data: dict[str, Any], provisional: bool) -> bool:
-        if self.volume_name_conflict:
+    def _matches_create(self, data: dict[str, Any], name: object, identity: Any) -> bool:
+        # Both reserved labels bind valid create facts even without a usable
+        # name. A contradictory name permanently rules out either target.
+        if self.verified or self.create_name_conflict:
             return False
-        name = data.get("Name")
-        if isinstance(name, str) and name and name != self.name:
-            # A contradictory create reply cannot be repaired by inspecting the
-            # requested name. Never redirect cleanup to the returned name either.
-            if provisional:
-                self.volume_name_conflict = True
-            return False
-        if provisional:
-            # Both ownership labels bind the facts even when the name is absent
-            # or malformed. Only an exact name can confirm the create reply.
-            if self.verified:
+        self.create_name_conflict = isinstance(name, str) and bool(name) and name != self.name
+        if self.kind == "volume":
+            if self.create_name_conflict:
                 return False
             self.fingerprint = {"Labels": data["Labels"], **_volume_facts(data)}
             if any(k in data and k not in self.fingerprint for k in _VOLUME_OPTIONAL):
                 raise PodmanError("Invalid Libpod volume create identity")
-            return name == self.name
+            if name != self.name:
+                return False
+        elif not _valid_id(identity):
+            return False
+        if self.identity and identity != self.identity:
+            return False
+        self.identity = identity
+        return name == self.name
+
+    def _matches_volume(self, data: dict[str, Any]) -> bool:
         fingerprint = _volume_identity(data, self.name)
         # A truncated 201 can constrain the first inspect, not define its full shape.
         expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
@@ -199,15 +202,17 @@ class _Intent:
             self._validate_inspect(name, identity, labels, data)
         if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
             return False
-        if self.kind == "volume":
-            if not self._matches_volume(data, provisional):
-                return False
-        elif not _valid_id(identity):
+        if provisional:
+            return self._matches_create(data, name, identity)
+        if self.create_name_conflict or name != self.name or not isinstance(identity, str):
             return False
-        if name != self.name or not isinstance(identity, str) or (self.identity and identity != self.identity):
+        if self.identity and identity != self.identity:
             return False
+        if self.kind == "volume" and not self._matches_volume(data):
+            return False
+        # A name lookup binds the ID but cannot establish visibility by ID.
+        self.verified = self.kind == "volume" or bool(self.identity)
         self.identity = identity
-        self.verified = self.verified or not provisional
         return True
 
     def reconcile(self, api: PodmanTransport, deadline: float, *, deleting: bool = False) -> None:
@@ -241,7 +246,8 @@ class _Intent:
         if self.path != lookup:
             exact = self.inspect(api, remaining())
             if exact is None or not self.matches(exact):
-                return True
+                # Retry a miss; only a definite mismatch retires the intent.
+                return exact is not None
         target = self.path
         if self.kind == "network":
             # Podman 5.4.2 ABI NetworkRm compares the argument to network

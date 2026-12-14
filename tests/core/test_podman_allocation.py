@@ -15,7 +15,12 @@ VISIBILITY adds one valid POST, failed readback through reconciliation,
 EOF, one inconclusive cleanup inspect and one definitive observation.
 _Intent.remove must retain the provisional identity across the first poll
 and delete only the matching object. test_visibility replays both kinds.
-A successful readback instead makes a later 404 terminal, as replayed by
+test_id_visibility replays the unverified branch of test_model_visibility
+for a lost network or container POST. A name match binds the full ID in
+_Intent.remove but leaves it unverified through two ID misses (optionally
+preceded by malformed data). Only matching ID, name and both labels allow
+deletion; a replacement or foreign label ends cleanup without deletion.
+A successful exact readback instead makes a later 404 terminal, as replayed by
 three-kind test_transitions (missing) and test_verified_absence.
 
 PARTIAL_VOLUMES replays every subset of required 201 fingerprint fields
@@ -27,6 +32,13 @@ VOLUME_NAMES varies the labelled 201 name and one known Driver or Id change.
 Only an exact name permits create. Missing or malformed names allow recovery
 by matching inspect; a different name rules out both targets permanently.
 test_volume_reply_name replays _Ledger.create, reconciliation and EOF cleanup.
+
+NETWORK_REPLIES crosses the same labelled name classes with full, missing
+and malformed 200 IDs, two possible visible IDs and immediate, 404 or
+incomplete visibility. test_network_reply_name replays _Ledger.create,
+_Intent.reconcile and cleanup. Delays last through the first cleanup poll.
+A full ID fixes the lookup route even without a usable name. Only agreeing
+ID and requested-name inspections may precede a non-forced named DELETE.
 """
 
 import secrets
@@ -71,7 +83,38 @@ PARTIAL_VOLUMES = tuple(
 )
 
 
-VOLUME_NAMES = tuple(product((..., None, [1], 0, "", *NAMES), (None, "Driver", "Id")))
+REPLY_NAMES = (..., None, [1], 0, "", *NAMES)
+VOLUME_NAMES = tuple(product(REPLY_NAMES, (None, "Driver", "Id")))
+NETWORK_ID = "0" * 64
+NETWORK_REPLIES: tuple[tuple[object, object, str, str], ...] = tuple(
+    product(
+        REPLY_NAMES,
+        (NETWORK_ID, ..., None, [], "", "0" * 12, "x" * 64),
+        (NETWORK_ID, "1" * 64),
+        ("immediate", "miss", "partial"),
+    )
+)
+
+
+def network_reply_model(name: object, identity: object, visible: str, delay: str) -> tuple[bool, str, bool]:
+    bound = identity == NETWORK_ID
+    consistent = name != NAMES[1] and (not bound or visible == identity)
+    matched = delay == "immediate" and consistent
+    confirmed = matched and name == NAMES[0] and bound
+    lookup = NETWORK_ID if bound else visible if matched else NAMES[0]
+    return confirmed, lookup, consistent
+
+
+def test_model_network_reply() -> None:
+    for name, identity, visible, delay in NETWORK_REPLIES:
+        confirmed, lookup, deleted = network_reply_model(name, identity, visible, delay)
+        if identity == NETWORK_ID:
+            assert lookup == identity
+            assert not deleted or visible == identity
+        if name == NAMES[1]:
+            assert not deleted
+        assert confirmed == (delay == "immediate" and name == NAMES[0] and identity == visible)
+        assert deleted == (name != NAMES[1] and (identity != NETWORK_ID or identity == visible))
 
 
 def volume_name_model(name: object, changed: str | None) -> tuple[bool, list[str]]:
@@ -268,6 +311,67 @@ def test_partial_volume(
     assert bool(api.objects) == (event in ("foreign", "changed", "replaced"))
 
 
+@pytest.mark.parametrize("name,identity,visible,delay", NETWORK_REPLIES)
+def test_network_reply_name(
+    name: object, identity: object, visible: str, delay: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested = NAMES[0]
+    confirmed, lookup, deleted = network_reply_model(name, identity, visible, delay)
+    lookups: list[str] = []
+    fields = {k: v for k, v in (("name", name), ("id", identity)) if v is not ...}
+
+    class Network(AllocationDaemon):
+        posts = 0
+        polls = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            if method == "POST":
+                self.posts += 1
+                current = super().request(method, path, **kwargs).json()
+                current["id"] = visible
+                return Reply({"labels": current["labels"], **fields})
+            if method == "GET" and self.objects:
+                lookups.append(path)
+                self.polls += int(self.ledger.closed)
+                current = self.objects[requested]
+                if self.polls < 2:
+                    if delay == "miss":
+                        return Reply(None, 404)
+                    if delay == "partial":
+                        return Reply({"id": "2" * 64, "name": requested})
+                return Reply(current)
+            if method == "DELETE":
+                assert deleted
+                assert path == f"/networks/{requested}"
+                assert lookups[-2:] == [f"/networks/{visible}/json", f"/networks/{requested}/json"]
+            return super().request(method, path, **kwargs)
+
+    api = Network("network", ("success", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    ticks = iter(range(500))
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if confirmed:
+        assert api.ledger.create("network", None, {}) == api.objects[requested]
+    else:
+        with pytest.raises(PodmanError):
+            api.ledger.create("network", None, {})
+    (intent,) = api.ledger.intents
+    assert intent.path == f"/networks/{lookup}"
+    assert intent.verified == (identity == NETWORK_ID and delay == "immediate" and deleted)
+    first = NETWORK_ID if identity == NETWORK_ID else requested
+    assert set(lookups) == {f"/networks/{first}/json"}
+    lookups.clear()
+    api.ledger.cleanup()
+    assert api.posts == 1
+    routes = [lookup] if delay == "immediate" else [lookup, lookup]
+    if deleted:
+        routes.extend([visible, requested] if lookup == requested else [requested])
+    assert lookups == [f"/networks/{key}/json" for key in routes]
+    assert api.deleted == ([requested] if deleted else [])
+    assert bool(api.objects) != deleted
+
+
 @pytest.mark.parametrize("name,changed", VOLUME_NAMES)
 def test_volume_reply_name(name: object, changed: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
     class Named(AllocationDaemon):
@@ -372,6 +476,64 @@ def test_visibility(kind: str, readback: str, first: str, final: str, monkeypatc
     assert api.polls >= 2
     assert api.deleted == ([NAMES[0]] if final == "owned" else [])
     assert bool(api.objects) == (final == "replacement")
+
+
+@pytest.mark.parametrize("kind", ["network", "container"])
+@pytest.mark.parametrize("malformed", [False, True])
+@pytest.mark.parametrize("final", ["owned", "replacement", life._SESSION, life._TOKEN])
+def test_id_visibility(kind: str, malformed: bool, final: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    name = NAMES[0]
+    named = f"/{kind}s/{name}"
+    exact = f"/{kind}s/{NETWORK_ID}"
+    lookups: list[str] = []
+    lag = [Reply({})] * int(malformed) + [Reply(None, 404), Reply(None, 404)]
+
+    class Delayed(AllocationDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            if method == "POST":
+                assert not self.objects
+                return super().request(method, path, **kwargs)
+            if not self.ledger.closed:
+                assert method == "GET"
+                assert path == named + "/json"
+                return Reply(None, 404)
+            if method == "DELETE":
+                assert not lag
+                assert final == "owned"
+                assert path == (named if kind == "network" else exact)
+                assert kind == "container" or not kwargs.get("query")
+                self.deleted.append(path)
+                return Reply(None, 204)
+            assert method == "GET"
+            lookups.append(path)
+            labels = self.objects[name]["labels"].copy()
+            by_id = path == exact + "/json"
+            if by_id and lag:
+                return lag.pop(0)
+            identity = "1" * 64 if by_id and final == "replacement" else NETWORK_ID
+            if by_id and final in (life._SESSION, life._TOKEN):
+                labels[final] = "foreign"
+            if kind == "network":
+                return Reply({"name": name, "id": identity, "labels": labels})
+            return Reply({"Name": name, "Id": identity, "Config": {"Labels": labels}})
+
+    api = Delayed(kind, ("lost", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    ticks = iter(range(500))
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks) / 10)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(PodmanError, match="uncertain"):
+        api.ledger.create(kind, name if kind == "container" else None, {})
+    (intent,) = api.ledger.intents
+    assert not intent.identity
+    routes = [named] + [exact] * (len(lag) + 1)
+    if kind == "network" and final == "owned":
+        routes.append(named)
+    api.ledger.cleanup()
+    assert lookups == [route + "/json" for route in routes]
+    assert intent.identity == NETWORK_ID
+    assert intent.verified == (final == "owned")
+    assert api.deleted == ([routes[-1]] if final == "owned" else [])
 
 
 @pytest.mark.parametrize("kind", ["network", "volume"])
