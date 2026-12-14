@@ -36,7 +36,21 @@ with web.waiting_for(HttpWaitStrategy(80)):
 
 The public classes keep their names. Native mode uses Libpod directly, without `DOCKER_HOST`, a CLI or Ryuk. Published ports default to `127.0.0.1`. Cached images are used first. Pulls use the service's registry credentials by default. For a fully qualified image you can set `REGISTRY_AUTH_FILE` to a JSON file with an inline `auths` entry for the registry host. Client-side credential helpers and repository-specific credentials are unsupported. Do not put credentials in the image name.
 
-Use context managers for prompt teardown. A local helper per process and socket tracks session-owned containers, networks and named volumes in memory. It attempts cleanup when the owner exits, including after a crash. The helper does not adopt existing volumes. Image `VOLUME` declarations do not create implicit anonymous volumes: mount a named volume explicitly for shared data. Pulled and built images stay in the local cache.
+Use `Network()` and `with_managed_volume(container_path, mode="rw")` for session-owned resources. The volume destination must be absolute. Use `"ro"` for read-only access. The method is native-only. It does not change module storage defaults.
+
+```python
+from testcontainers.core.container import DockerContainer
+from testcontainers.core.network import Network
+
+with Network() as network:
+    app = DockerContainer("docker.io/library/alpine:3.23").with_network(network)
+    with app.with_managed_volume("/data").with_command(["sleep", "60"]):
+        assert app.exec(["touch", "/data/marker"]).exit_code == 0
+```
+
+A local helper per process and socket generates a `tc-` name with a fresh ULID for each managed network and volume attempt. Read the actual network name after `create()` or context entry. The helper records the name and secret ownership labels in memory before sending the create request. It retries once with a new ULID only after confirming a name collision. An uncertain reply fails the request and leaves the original record for verification and cleanup. Context exit removes the container and managed network promptly when possible. Managed volumes last until session cleanup, including after a crash.
+
+Assigning `network.name` before creation makes the network caller-owned. Creation still requires an unused name. Neither context exit nor `remove()` deletes it. Attach to an existing network with `with_kwargs(network="existing-network")`. `with_volume_mapping("existing-data", "/data", "rw")` attaches a named volume, creating it if absent. In both cases the caller owns the named volume, even if creation fails after the daemon commits it. The SDK never adopts it. Image `VOLUME` declarations do not create implicit anonymous volumes. Pulled and built images stay in the local cache.
 
 The creator's helper first retries cleanup for up to 15 seconds per resource type, in order: containers, networks, then volumes. For remaining networks and volumes it waits five seconds between polling rounds, without holding the volume lock. Each verified attachment to a container managed by another native Python session renews that resource's 15-second retry window. The helper can outlive the creator indefinitely while the attachment remains verifiable. After the last detach it checks ownership again before removing the resource without force. Probes allow three seconds each for resource inspection, filtered listing and the batch of container inspections. Slow calls and other pending resources can delay a round.
 
@@ -46,12 +60,13 @@ Named volumes require a stable, local runtime directory owned by the effective U
 
 All helpers must see the same directory and mount throughout creation and cleanup, including across namespaces. They take a bounded exclusive `flock` on `testcontainers.libpod.volumes.lock` for volume creation, attachment and removal. This empty, single-link regular file (mode `0600`) holds no session data. The lock releases on close, but the file stays until the runtime directory is removed. Do not remove or replace it while helpers may run. If validation or locking fails, the operation stops and cleanup may leave volumes behind.
 
-Trust the socket owner and any proxy. The SDK checks the connected peer's effective UID, not what a same-user proxy forwards to. Libpod cannot atomically check and delete a named volume or network. Other clients must not replace these resources or copy ownership labels during managed operations.
+Trust the socket owner and any proxy. The SDK checks the connected peer's effective UID, not what a same-user proxy forwards to. Libpod cannot atomically check and delete a named volume or network. The coordination model covers simultaneous SDK jobs under one user. It does not cover deliberate external deletion and recreation with copied generated names or labels.
 
 Native mode supports `DockerContainer` waits, logs, non-interactive exec, file copies, absolute bind paths, named volumes and bridge networks with aliases. The transport buffers responses up to 64 MiB with a 30-second default timeout. Use `docker_client_kw={"timeout": 120}` for longer operations.
 
 - `DockerImage` requires `clean_up=False`, no tag, and a dedicated directory containing only a regular `Dockerfile` or `Containerfile` up to 4 MiB. No recursive project upload or automatic image deletion occurs.
-- Compose, reuse labels, arbitrary Docker SDK methods, privileged container creation, device requests and unsupported Docker options raise `PodmanUnsupportedError`. Community modules that rely on these features need the compatibility mode below.
+- `DockerCompose` raises `PodmanUnsupportedError` on construction. Libpod has no Compose orchestration endpoint. Native mode does not load or merge Compose files, resolve environment files or profiles, render config, build or pull services, run up, stop or down, manage project networks or volumes, discover services or containers, resolve service hosts and ports, run service waits, fetch service logs or exec in a service. It never switches to a Compose CLI or a Docker client.
+- Reuse labels, arbitrary Docker SDK methods, privileged container creation, device requests and unsupported Docker options raise `PodmanUnsupportedError`. Community modules that rely on these features need the compatibility mode below. Native compatibility across all community modules remains unverified.
 
 ### Docker-compatible Podman
 

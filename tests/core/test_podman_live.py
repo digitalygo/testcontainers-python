@@ -155,17 +155,33 @@ def external(live: Recorder) -> Iterator[str]:
         wait_removed(live, resources)
 
 
+def managed_keys(live: Recorder, ids: dict[str, str], ready: Path) -> list[tuple[str, str]]:
+    inspected = api(live.upstream, f"containers/{ids['containers']}/json")
+    (network,) = inspected["NetworkSettings"]["Networks"]
+    (volume,) = (m["Name"] for m in inspected["Mounts"] if m["Destination"] == "/data")
+    for generated in (network, volume):
+        assert re.fullmatch(r"tc-[0-7][0-9A-HJKMNP-TV-Z]{25}", generated)
+    assert network != volume
+    ids["volumes"] = volume
+    return [
+        ("containers", inspected["Name"]),
+        ("containers", ready.name + "-peer"),
+        ("networks", network),
+        ("volumes", volume),
+    ]
+
+
 @contextmanager
 def consumer(
     live: Recorder, work: Path, mode: str, extra: str = ""
 ) -> Iterator[tuple[subprocess.Popen[bytes], dict[tuple[str, str], str]]]:
     name = "tc-py-" + uuid4().hex
     ready = work / name
-    keys = [("containers", name), ("containers", name + "-peer"), ("networks", name), ("volumes", name)]
-    for kind, key in keys:
-        assert api(live.upstream, f"{kind}/{key}/json") is None
+    keys = [("containers", name), ("containers", name + "-peer")]
+    assert all(api(live.upstream, f"{kind}/{key}/json") is None for kind, key in keys)
     resources: dict[tuple[str, str], str] = {}
-    with subprocess.Popen([sys.executable, __file__, mode, str(ready), extra], stdin=subprocess.PIPE) as child:
+    program = "hold" if mode in {"victim", "released"} else mode
+    with subprocess.Popen([sys.executable, __file__, program, str(ready), extra], stdin=subprocess.PIPE) as child:
         try:
             deadline = time.monotonic() + 90
             while not ready.exists():
@@ -174,8 +190,10 @@ def consumer(
                 time.sleep(0.05)
             assert child.poll() is None
             ids = json.loads(ready.read_text())
+            if "networks" in ids:
+                keys = managed_keys(live, ids, ready)
             for kind, key in keys:
-                field = kind if key == name else "peer"
+                field = "peer" if key == ready.name + "-peer" else kind
                 if field not in ids:
                     continue
                 uid = identity(live, kind, key)
@@ -223,6 +241,46 @@ def test_recorder_refuses_compatibility_api() -> None:
             assert not recorder.routes
 
 
+@pytest.mark.parametrize("kind", ["network", "volume"])
+def test_native_collision(live: Recorder, external: str, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from testcontainers.core import _podman_lifecycle as life
+    from testcontainers.core._podman_transport import PodmanTransport
+
+    from ._podman_live_proxy import recording
+
+    # Simulate only the stale negative preflight. Use real duplicate-create
+    # responses, inspection and cleanup through a separate strict recorder so
+    # the losing POST cannot overwrite the control owner's recorded labels.
+    inspect = life._Intent.inspect
+    missed = False
+
+    def stale(item: life._Intent, api: PodmanTransport, timeout: float | None = None) -> dict[str, Any] | None:
+        nonlocal missed
+        if not missed and item.name == external:
+            missed = True
+            return None
+        return inspect(item, api, timeout)
+
+    monkeypatch.setattr(life._Intent, "inspect", stale)
+    fresh = life._new_name()
+    monkeypatch.setattr(life, "_new_name", iter((external, fresh)).__next__)
+    with tempfile.TemporaryDirectory() as work:
+        proxy = Path(work) / "collision.sock"
+        with recording(proxy, live.upstream) as recorder:
+            ledger = life._Ledger(PodmanTransport(str(proxy)))
+            ledger.ready()
+            try:
+                ledger.create(kind, None, {})
+                assert [item.name for item in ledger.intents] == [fresh]
+                uid = identity(recorder, kind + "s", fresh)
+                assert uid
+            finally:
+                ledger.cleanup()
+            assert absent(recorder, kind + "s", fresh, uid)
+            assert not any(method == "DELETE" and external in route for _, method, route in recorder.routes)
+            assert identity(live, kind + "s", external)
+
+
 def test_public_http(live: Recorder, tmp_path: Path) -> None:
     for image in (ALPINE, NGINX):
         assert api(live.upstream, f"images/{image}/json"), f"cache {image} first"
@@ -243,6 +301,8 @@ def test_crash(live: Recorder, external: str, tmp_path: Path) -> None:
     assert api(live.upstream, f"images/{ALPINE}/json")
     with consumer(live, tmp_path, "hold", external) as (sibling, kept):
         with consumer(live, tmp_path, "victim", external) as (victim, doomed):
+            assert len(kept) == len(doomed) == 3
+            assert kept.keys().isdisjoint(doomed)
             cid = next(uid for (kind, _), uid in doomed.items() if kind == "containers")
             api(live.upstream, f"networks/{external}/connect", "POST", {"container": cid})
             inspected = api(live.upstream, f"containers/{cid}/json")
@@ -280,7 +340,8 @@ def test_shared_volume(live: Recorder, external: str, tmp_path: Path, mode: str)
             (volume,) = (uid for (kind, _), uid in owned.items() if kind == "volumes")
             labels = live.created["volumes", volume].copy()
             session = "org.testcontainers.podman.session"
-            assert labels[session] == live.created["containers", volume][session]
+            (container,) = (key for key in owned if key[0] == "containers")
+            assert labels[session] == live.created[container][session]
             assert re.fullmatch("[0-9a-f]{48}", labels["org.testcontainers.podman.resource"])
             with consumer(live, tmp_path, "hold", volume) as (sibling, mounted):
                 cid = next(uid for (kind, _), uid in mounted.items() if kind == "containers")
@@ -345,7 +406,7 @@ def test_shared_network(live: Recorder, external: str, tmp_path: Path) -> None:
         start = len(live.routes)
         with consumer(live, tmp_path, "victim", external) as (creator, owned):
             ((name, nid),) = ((name, uid) for (kind, name), uid in owned.items() if kind == "networks")
-            creator_id = owned["containers", name]
+            ((creator_name, creator_id),) = ((n, uid) for (kind, n), uid in owned.items() if kind == "containers")
             (helper,) = (
                 pid for pid, method, route in live.routes[start:] if (method, route) == ("POST", "networks/create")
             )
@@ -365,7 +426,7 @@ def test_shared_network(live: Recorder, external: str, tmp_path: Path) -> None:
                 print("SIGKILL owned creator", creator.pid, "helper", helper)
                 creator.kill()
                 assert creator.wait(timeout=10) == -signal.SIGKILL
-                wait_removed(live, {("containers", name): creator_id})
+                wait_removed(live, {("containers", creator_name): creator_id})
                 assert (helper, "DELETE", f"containers/{creator_id}") in live.routes[start:]
                 # Hold the network beyond the helper's initial 15-second sweep.
                 time.sleep(20)
@@ -460,7 +521,10 @@ def http_probe(ready: Path, network: Network, web: DockerContainer) -> None:
         peer = (
             DockerContainer(ALPINE, name=ready.name + "-peer")
             .with_network(network)
-            .with_volume_mapping(ready.name, "/data")
+            .with_volume_mapping(
+                next(m["Name"] for m in web.get_wrapped_container().attrs["Mounts"] if m["Destination"] == "/data"),
+                "/data",
+            )
         )
         peer.with_command(
             ["sh", "-c", "wget -T 5 -qO- http://web/probe && cat /data/token && printf stderr >&2 && exit 29"]
@@ -474,7 +538,6 @@ def http_probe(ready: Path, network: Network, web: DockerContainer) -> None:
                 containers=web.get_container_id(),
                 peer=peer.get_container_id(),
                 networks=network.id,
-                volumes=ready.name,
             )
         web.get_wrapped_container().stop(timeout=5)
         web.reload()
@@ -491,7 +554,7 @@ def run(mode: str, ready: Path, extra: str) -> None:
     elif mode == "join":
         peer = DockerContainer(ALPINE, name=ready.name).with_kwargs(network=extra)
         with peer.with_command(["sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"]):
-            assert peer.exec(["ping", "-c", "1", "-W", "3", extra]).exit_code == 0
+            assert peer.exec(["ping", "-c", "1", "-W", "3", "creator"]).exit_code == 0
             print("creator DNS and reachability passed", extra, flush=True)
             announce(ready, containers=peer.get_container_id())
             peer.get_wrapped_container().stop(timeout=5)
@@ -500,11 +563,11 @@ def run(mode: str, ready: Path, extra: str) -> None:
             assert pulled.wait() == 7
             announce(ready, containers=pulled.get_container_id())
     else:
-        network = Network()
-        network.name = ready.name
-        with network:
-            app = DockerContainer(NGINX if mode == "http" else ALPINE, name=ready.name).with_network(network)
-            app.with_volume_mapping(ready.name, "/data", "rw")
+        with Network() as network:
+            app = DockerContainer(NGINX if mode == "http" else ALPINE).with_network(network)
+            app.with_managed_volume("/data")
+            if mode != "http":
+                app.with_network_aliases("creator")
             if mode == "http":
                 http_probe(ready, network, app)
             else:
@@ -513,7 +576,7 @@ def run(mode: str, ready: Path, extra: str) -> None:
                 )
                 with app:
                     assert app.exec(["touch", "/external/marker", "/data/marker"]).exit_code == 0
-                    announce(ready, containers=app.get_container_id(), networks=network.id, volumes=ready.name)
+                    announce(ready, containers=app.get_container_id(), networks=network.id)
     assert os.environ["DOCKER_HOST"] == "unix:///nonexistent/tc-python-docker.sock"
 
 

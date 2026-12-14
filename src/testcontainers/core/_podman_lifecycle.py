@@ -40,6 +40,19 @@ _TOKEN = "org.testcontainers.podman.resource"
 _MAX_FRAME = 64 * 1024 * 1024
 
 
+class _Collision(PodmanError):
+    """A different allocation demonstrably occupies the candidate name."""
+
+
+def _new_name() -> str:
+    millis = time.time_ns() // 1_000_000
+    if not 0 <= millis < 1 << 48:
+        raise PodmanError("Clock outside ULID timestamp range")
+    value = (millis << 80) | secrets.randbits(80)
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return "tc-" + "".join(alphabet[(value >> shift) & 31] for shift in range(125, -1, -5))
+
+
 def _runtime_directory(stack: ExitStack, path: Path, uid: int) -> int:
     if path.anchor != "/" or ".." in path.parts or path == Path("/"):
         raise PodmanError("Invalid Podman runtime directory")
@@ -106,6 +119,7 @@ class _Intent:
     token: str = field(default_factory=lambda: secrets.token_hex(24))
     identity: str = ""
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    verified: bool = False
 
     @property
     def path(self) -> str:
@@ -120,15 +134,32 @@ class _Intent:
             raise PodmanError("Invalid Libpod inspect response")
         return data
 
-    def matches(self, data: dict[str, Any]) -> bool:
+    def _validate_inspect(self, name: Any, identity: Any, labels: Any, data: dict[str, Any]) -> None:
+        # Missing or malformed evidence is not proof of a replacement.
+        if not isinstance(name, str) or not name or (self.kind != "volume" and not _valid_id(identity)):
+            raise PodmanError("Invalid Libpod inspect identity")
+        if labels is not None and (
+            not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values())
+        ):
+            raise PodmanError("Invalid Libpod inspect labels")
+        if self.kind == "volume":
+            _volume_identity(data, name)
+            if any(not isinstance(data.get(k), str) or not data[k] for k in self.fingerprint if k != "Labels"):
+                raise PodmanError("Incomplete Libpod volume inspect")
+
+    def matches(self, data: Any, *, provisional: bool = False) -> bool:
+        if not isinstance(data, dict):
+            raise PodmanError("Invalid Libpod inspect response")
         if self.kind == "container":
             config = data.get("Config")
-            labels = config.get("Labels") if isinstance(config, dict) else None
+            labels = config.get("Labels", ...) if isinstance(config, dict) else ...
             name, identity = data.get("Name"), data.get("Id")
         elif self.kind == "network":
-            labels, name, identity = data.get("labels"), data.get("name"), data.get("id")
+            labels, name, identity = data.get("labels", ...), data.get("name"), data.get("id")
         else:
-            labels, name, identity = data.get("Labels"), data.get("Name"), data.get("Name")
+            labels, name, identity = data.get("Labels", ...), data.get("Name"), data.get("Name")
+        if not provisional:
+            self._validate_inspect(name, identity, labels, data)
         if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
             return False
         if name != self.name or not isinstance(identity, str) or (self.identity and identity != self.identity):
@@ -141,6 +172,7 @@ class _Intent:
         elif not _valid_id(identity):
             return False
         self.identity = identity
+        self.verified = self.verified or not provisional
         return True
 
     def reconcile(self, api: PodmanTransport, deadline: float, *, deleting: bool = False) -> None:
@@ -165,8 +197,8 @@ class _Intent:
         lookup = self.path
         data = self.inspect(api, remaining())
         if data is None:
-            # Missing confirmed objects are gone. A timed-out POST may still commit.
-            return bool(self.identity)
+            # Even a successful POST may precede the first visible inspect.
+            return self.verified
         if not self.matches(data):
             return True
         # A lost POST was looked up by name. Verify the actual delete target
@@ -181,7 +213,7 @@ class _Intent:
             # *names* for its in-use guard. Verify both lookups before DELETE.
             target = f"/networks/{self.name}"
             named = api.request("GET", target + "/json", timeout=remaining()).json()
-            if not isinstance(named, dict) or not self.matches(named):
+            if not self.matches(named):
                 return True
         try:
             result = api.request(
@@ -247,6 +279,35 @@ def _valid_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
 
 
+def _foreign(labels: Any, item: _Intent) -> bool:
+    return labels is None or (
+        isinstance(labels, dict)
+        and all(isinstance(value, str) for value in labels.values())
+        and labels.get(_SESSION) != item.session
+        and labels.get(_TOKEN) != item.token
+    )
+
+
+def _network_conflict(api: PodmanTransport, item: _Intent, error: Any) -> None:
+    # 5.4.2 CreateNetwork maps ErrNetworkExists to a 409 ErrorModel.
+    # A truncated error or a lookup by ID prefix is not a confirmed conflict.
+    if (
+        isinstance(error, dict)
+        and error.get("response") == 409
+        and all(isinstance(error.get(k), str) and error[k] for k in ("cause", "message"))
+    ):
+        current = item.inspect(api)
+        if (
+            current
+            and current.get("name") == item.name
+            and _valid_id(current.get("id"))
+            and "labels" in current
+            and _foreign(current["labels"], item)
+        ):
+            raise _Collision("Podman network name already exists")
+    raise PodmanError("Cannot confirm Podman network conflict", 409)
+
+
 class _Ledger:
     def __init__(self, api: PodmanTransport):
         self.api = api
@@ -261,25 +322,67 @@ class _Ledger:
         self.api.verify()
         self.armed = True
 
-    def create(self, kind: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if not self.armed or kind not in _ORDER or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+    def create(self, kind: str, name: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.armed or kind not in _ORDER:
             raise PodmanError("Invalid managed Podman create or inactive cleanup helper")
-        volumes = payload.get("volumes", []) if kind == "container" else []
-        if not volumes and kind != "volume":
+        if kind != "container":
+            if name is not None:
+                raise PodmanError("Managed Podman names must be generated internally")
+            with _volume_lock(time.monotonic() + self.api.timeout) if kind == "volume" else nullcontext():
+                return self._allocate(kind, payload)
+        if not name or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise PodmanError("Invalid managed Podman container name")
+        if not payload.get("volumes"):
             return self._create(kind, name, payload)
         with _volume_lock(time.monotonic() + self.api.timeout):
             expected = {}
+            volumes = [dict(mount) for mount in payload["volumes"]]
             for volume in volumes:
-                source, dest = volume.get("Name"), volume.get("Dest")
-                if (
-                    not isinstance(source, str)
-                    or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", source)
-                    or not isinstance(dest, str)
-                ):
+                dest = volume.get("Dest")
+                if not isinstance(dest, str):
                     raise PodmanError("Invalid managed Podman volume mount")
-                data = self._create("volume", source, {})
+                if "Name" not in volume:
+                    data = self._allocate("volume", {})
+                    source = volume["Name"] = data["Name"]
+                else:
+                    source = volume["Name"]
+                    if not isinstance(source, str) or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", source):
+                        raise PodmanError("Invalid managed Podman volume mount")
+                    data = self._explicit_volume(source)
                 expected[source, dest] = _volume_identity(data, source)
-            return self._create(kind, name, payload, expected)
+            return self._create(kind, name, dict(payload, volumes=volumes), expected)
+
+    def _explicit_volume(self, name: str) -> dict[str, Any]:
+        # Create-on-mount is not an ownership transfer, even on a lost reply.
+        lookup = _Intent("volume", name, self.session)
+        existing = lookup.inspect(self.api)
+        if existing is not None:
+            return existing
+        try:
+            result = self.api.request(
+                "POST", "/volumes/create", json_body={"Name": name, "IgnoreIfExists": True}, statuses=(201,)
+            ).json()
+        except PodmanError:
+            lookup.reconcile(self.api, time.monotonic() + 3)
+            raise
+        current = lookup.inspect(self.api)
+        if (
+            not isinstance(result, dict)
+            or current is None
+            or _volume_identity(result, name) != _volume_identity(current, name)
+        ):
+            raise PodmanError("Podman volume changed during create")
+        return current
+
+    def _allocate(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        first = _new_name()
+        try:
+            return self._create(kind, first, payload)
+        except _Collision:
+            retry = _new_name()
+            if retry == first:
+                raise
+            return self._create(kind, retry, payload)
 
     def _create(
         self,
@@ -293,7 +396,9 @@ class _Ledger:
         if existing is not None:
             if kind == "volume":
                 _volume_identity(existing, name)
-                return existing
+                raise _Collision("Podman volume name already exists")
+            if kind == "network" and existing.get("name") == name and _valid_id(existing.get("id")):
+                raise _Collision("Podman network name already exists")
             raise PodmanError(f"Podman {kind} name already exists", 409)
         # Canonicalize case-insensitive Go JSON keys before adding reserved labels.
         body = {k: v for k, v in payload.items() if k.lower() not in ("labels", "name", "ignoreifexists")}
@@ -306,20 +411,18 @@ class _Ledger:
         self.intents.append(item)
         try:
             response = self.api.request(
-                "POST", f"/{kind}s/create", json_body=body, statuses=(200,) if kind == "network" else (201,)
+                "POST", f"/{kind}s/create", json_body=body, statuses=(200, 409) if kind == "network" else (201,)
             )
-        except PodmanError as exc:
-            if exc.status == 409:
-                self.intents.remove(item)
-                if kind == "volume":
-                    shared = item.inspect(self.api)
-                    if shared is not None:
-                        _volume_identity(shared, name)
-                        return shared
-            elif (expected or kind == "volume") and exc.status is None:
+            if kind == "network" and response.status == 409:
+                _network_conflict(self.api, item, response.json())
+            return self._confirm(item, response.json(), expected)
+        except _Collision:
+            self.intents.remove(item)
+            raise
+        except PodmanError:
+            if kind != "container" or expected:
                 item.reconcile(self.api, time.monotonic() + 3)
             raise
-        return self._confirm(item, response.json(), expected)
 
     def _confirm(
         self, item: _Intent, result: Any, expected: dict[tuple[str, str], dict[str, Any]] | None
@@ -328,21 +431,38 @@ class _Ledger:
         if not isinstance(result, dict):
             raise PodmanError("Invalid Libpod create response")
         if kind == "volume":
-            item.matches(result)
+            if not item.matches(result, provisional=True):
+                # IgnoreIfExists returns HTTP 201 even for an existing volume.
+                # Both the response and inspect must identify that same object.
+                current = item.inspect(self.api)
+                if (
+                    current
+                    and "Labels" in result
+                    and "Labels" in current
+                    and result["Labels"] == current["Labels"]
+                    and _foreign(result["Labels"], item)
+                    and all(isinstance(result.get(k), str) and result[k] for k in ("Mountpoint", "Driver"))
+                    and _volume_identity(result, name) == _volume_identity(current, name)
+                ):
+                    raise _Collision("Podman volume name already exists")
+                raise PodmanError("Cannot verify Podman volume create response")
+        elif kind == "network":
+            if not item.matches(result, provisional=True):
+                raise PodmanError("Cannot verify Podman network create response")
         else:
-            identity = result.get("id" if kind == "network" else "Id")
+            identity = result.get("Id")
             if not _valid_id(identity):
                 raise PodmanError("Missing full ID in Libpod create response")
             item.identity = identity
         current = item.inspect(self.api)
         if current is None or not item.matches(current):
-            if kind == "volume" and current is not None and not item.identity:
-                if _volume_identity(current, name) != _volume_identity(result, name):
-                    raise PodmanError("Podman volume changed during create")
-                self.intents.remove(item)
-                return current
             raise PodmanError(f"Cannot verify ownership of created Podman {kind}")
-        for (source, dest), fingerprint in (expected or {}).items():
+        if expected:
+            self._verify_mounts(current, expected)
+        return result
+
+    def _verify_mounts(self, current: dict[str, Any], expected: dict[tuple[str, str], dict[str, Any]]) -> None:
+        for (source, dest), fingerprint in expected.items():
             if not any(
                 isinstance(mount, dict)
                 and mount.get("Type") == "volume"
@@ -354,7 +474,6 @@ class _Ledger:
             volume = _Intent("volume", source, self.session).inspect(self.api)
             if volume is None or _volume_identity(volume, source) != fingerprint:
                 raise PodmanError("Podman volume changed during container create")
-        return result
 
     def cleanup(self) -> None:
         self.armed = False
@@ -521,11 +640,11 @@ class PodmanSession:
             else:
                 future.set_result(reply)
 
-    def create(self, kind: _Kind, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def create(self, kind: _Kind, name: str | None, payload: dict[str, Any]) -> dict[str, Any]:
         if self._channel.fileno() < 0:
             raise PodmanError("Lost Podman cleanup helper")
         frame = _frame({"kind": kind, "name": name, "payload": payload})
-        timeout = (4 + 4 * len(payload.get("volumes", []))) * self._timeout + 5
+        timeout = (7 + 7 * len(payload.get("volumes", []))) * self._timeout + 5
         future: Future[dict[str, Any]] = Future()
         try:
             self._jobs.put((frame, timeout, future))

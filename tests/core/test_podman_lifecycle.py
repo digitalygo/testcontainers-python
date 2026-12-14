@@ -288,11 +288,12 @@ def test_transitions(outcomes: tuple[str, ...], monkeypatch: pytest.MonkeyPatch)
     ledger.ready()
     for kind, outcome in api.outcomes.items():
         payload = {"Labels" if kind == "volume" else "labels": {"user": "ok"}}
-        if outcome.startswith("lost") or (outcome in ("existing", "foreign") and kind != "volume"):
+        # Replay a single candidate; test_allocation covers name generation and retry.
+        if outcome.startswith("lost") or outcome in ("existing", "foreign"):
             with pytest.raises(PodmanError):
-                ledger.create(kind, kind, payload)
+                ledger._create(kind, kind, payload)
         else:
-            result = ledger.create(kind, kind, payload)
+            result = ledger._create(kind, kind, payload)
             assert result == api.objects[kind]
         if outcome == "replaced":
             api.objects[kind][{"container": "Id", "network": "id", "volume": "CreatedAt"}[kind]] = "a" * 64
@@ -331,19 +332,21 @@ def test_racing_conflict(kind: str) -> None:
     class Conflict(Daemon):
         def request(self, method: str, path: str, **kwargs: Any) -> Any:
             if method == "POST":
-                self.objects[kind] = {"Name": kind, "Labels": {"user": "other"}, "CreatedAt": "other"}
+                labels = {"user": "other"}
+                self.objects[kind] = {
+                    "volume": {"Name": kind, "Labels": labels, "CreatedAt": "other"},
+                    "network": {"name": kind, "id": "a" * 64, "labels": labels},
+                    "container": {"Name": kind, "Id": "a" * 64, "Config": {"Labels": labels}},
+                }[kind]
                 raise PodmanError("conflict", 409)
             return super().request(method, path, **kwargs)
 
     api = Conflict(("owned",) * 3)
     ledger = life._Ledger(api)
     ledger.ready()
-    if kind == "volume":
-        assert ledger.create(kind, kind, {}) == api.objects[kind]
-    else:
-        with pytest.raises(PodmanError, match="conflict"):
-            ledger.create(kind, kind, {})
-    assert not ledger.intents
+    with pytest.raises(PodmanError, match="conflict"):
+        ledger._create(kind, kind, {})
+    assert len(ledger.intents) == 1
     ledger.cleanup()
     assert not api.deleted
 
@@ -352,12 +355,13 @@ def test_bounded_outage(monkeypatch: pytest.MonkeyPatch) -> None:
     api = Daemon(("lost",) * 3)
     ledger = life._Ledger(api)
     ledger.ready()
-    with pytest.raises(PodmanError, match="lost"):
-        ledger.create("network", "network", {"labels": {"user": "ok"}})
-    del api.objects["network"]
     ticks = iter(range(100))
     monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(time, "sleep", lambda _: None)
+    # Keep the daemon object invisible through immediate reconciliation too.
+    monkeypatch.setattr(time, "sleep", lambda _: api.objects.clear())
+    with pytest.raises(PodmanError, match="lost"):
+        ledger._create("network", "network", {"labels": {"user": "ok"}})
+    assert not ledger.intents[0].identity
     ledger.cleanup()
     assert next(ticks) >= 15
     assert not api.deleted
@@ -368,6 +372,12 @@ NAMED = {"volumes": [{"Name": "volume", "Dest": "/data"}], "labels": {"user": "o
 
 class MountDaemon(Daemon):
     def request(self, method: str, path: str, **kwargs: Any) -> Any:
+        if method == "POST" and path == "/volumes/create" and "Labels" not in kwargs["json_body"]:
+            assert kwargs["json_body"] == {"Name": "volume", "IgnoreIfExists": True}
+            self.objects["volume"] = {"Name": "volume", "CreatedAt": "explicit"}
+            if self.outcomes["volume"] == "lost":
+                raise PodmanError("lost reply")
+            return Reply(self.objects["volume"], 201)
         if method == "DELETE" and path == "/volumes/volume" and "container" in self.objects:
             assert not kwargs.get("query")
             raise PodmanError("busy", 409)
@@ -441,7 +451,8 @@ def test_shared_cleanup(kind: str, mode: str, monkeypatch: pytest.MonkeyPatch) -
     api = Shared(("owned",) * 3)
     ledger = life._Ledger(api)
     ledger.ready()
-    ledger.create(kind, kind, {"labels": {"user": "ok"}})
+    monkeypatch.setattr(life, "_new_name", lambda: kind)
+    ledger.create(kind, None, {"labels": {"user": "ok"}})
     original = json.loads(json.dumps(api.objects))
     monkeypatch.setattr(time, "monotonic", lambda: clock)
     monkeypatch.setattr(time, "sleep", advance)
@@ -483,7 +494,8 @@ def test_volume_race(cleanup_first: bool, monkeypatch: pytest.MonkeyPatch) -> No
     prior, sibling = life._Ledger(api), life._Ledger(api)
     prior.ready()
     sibling.ready()
-    original = prior.create("volume", "volume", {})
+    monkeypatch.setattr(life, "_new_name", lambda: "volume")
+    original = prior.create("volume", None, {})
     waiting = threading.Event()
     import fcntl
 
@@ -526,7 +538,39 @@ def test_volume_race(cleanup_first: bool, monkeypatch: pytest.MonkeyPatch) -> No
         sibling.cleanup()
         sweep.result(timeout=3)
     assert release.is_set()
-    assert not api.objects
+    assert api.objects == ({"volume": {"Name": "volume", "CreatedAt": "explicit"}} if cleanup_first else {})
+
+
+def test_managed_destination_is_resolved_before_container_post(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = MountDaemon(("owned",) * 3)
+    ledger = life._Ledger(api)
+    ledger.ready()
+    monkeypatch.setattr(life, "_new_name", lambda: "volume")
+    payload: dict[str, Any] = {"volumes": [{"Dest": "/data", "Options": ["rw"]}], "labels": {"user": "ok"}}
+    ledger.create("container", "container", payload)
+    assert [item.kind for item in ledger.intents] == ["volume", "container"]
+    volume, container = api.posts
+    assert volume["Name"] == "volume"
+    assert volume["Labels"][life._TOKEN] != container["labels"][life._TOKEN]
+    assert container["volumes"] == [{"Name": "volume", "Dest": "/data", "Options": ["rw"]}]
+    assert "Name" not in payload["volumes"][0]
+    ledger.cleanup()
+    assert api.deleted == ["container", "volume"]
+
+
+@pytest.mark.parametrize("outcome", ["owned", "lost"])
+def test_explicit_create_is_never_owned(outcome: str) -> None:
+    api = MountDaemon((outcome, "owned", "owned"))
+    ledger = life._Ledger(api)
+    ledger.ready()
+    if outcome == "lost":
+        with pytest.raises(PodmanError, match="lost reply"):
+            ledger.create("container", "container", NAMED)
+    else:
+        ledger.create("container", "container", NAMED)
+    assert all(item.kind != "volume" for item in ledger.intents)
+    ledger.cleanup()
+    assert api.objects == {"volume": {"Name": "volume", "CreatedAt": "explicit"}}
 
 
 @pytest.mark.parametrize("fault", ["missing", "mount", "replacement", "external", "lost"])
@@ -556,7 +600,7 @@ def test_verify_mount(fault: str) -> None:
     assert api.deleted == ([] if fault == "missing" else ["container"])
 
 
-def test_lost_volume_delete() -> None:
+def test_lost_volume_delete(monkeypatch: pytest.MonkeyPatch) -> None:
     class LostDelete(Daemon):
         def request(self, method: str, path: str, **kwargs: Any) -> Any:
             reply = super().request(method, path, **kwargs)
@@ -567,7 +611,8 @@ def test_lost_volume_delete() -> None:
     api = LostDelete(("owned",) * 3)
     ledger = life._Ledger(api)
     ledger.ready()
-    ledger.create("volume", "volume", {})
+    monkeypatch.setattr(life, "_new_name", lambda: "volume")
+    ledger.create("volume", None, {})
     ledger.cleanup()
     assert api.deleted == ["volume"]
 
@@ -648,7 +693,7 @@ def test_unsafe_coordination(runtime: Path, fault: str, monkeypatch: pytest.Monk
     ledger = life._Ledger(api)
     ledger.ready()
     with pytest.raises(PodmanError):
-        ledger.create("volume", "volume", {})
+        ledger.create("volume", None, {})
     assert not api.posts
 
 
@@ -674,9 +719,9 @@ def _interrupt_requests(session: life.PodmanSession, started: threading.Event, m
 
     with monkeypatch.context() as patch:
         patch.setattr(Future, "result", interrupt)
-        for name in ("second", "queued"):
+        for _ in range(2):
             with pytest.raises(KeyboardInterrupt):
-                session.create("volume", name, {})
+                session.create("volume", None, {})
 
 
 def _assert_fork_closed(session: life.PodmanSession) -> None:
@@ -720,7 +765,7 @@ def test_ipc(tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> None
         def do_POST(self) -> None:
             assert self.path == prefix + "/volumes/create"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if body["Name"] == "second":
+            if len(objects) == 1:
                 started.set()
                 assert release.wait(3)
             obj = objects[body["Name"]] = dict(body, CreatedAt="first")
@@ -744,13 +789,15 @@ def test_ipc(tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> None
             assert life.get_session(api) is session
             with pytest.raises(PodmanError):
                 session.create("volume", "..", {})
-            assert session.create("volume", "v", {}) == objects["v"]
+            first = session.create("volume", None, {})
+            assert first == objects[first["Name"]]
             if mode != "lost":
                 _interrupt_requests(session, started, monkeypatch)
                 if mode == "cancel":
                     release.set()
-                    assert session.create("volume", "v", {}) == objects["v"]
-                    assert set(objects) == {"v", "second"}
+                    third = session.create("volume", None, {})
+                    assert third == objects[third["Name"]]
+                    assert len(objects) == 3
                     assert not deleted.is_set()
             else:
                 session._channel.close()

@@ -92,6 +92,14 @@ def _ports(ports: Mapping[str, Any]) -> list[dict[str, Any]]:
     return mappings
 
 
+class _VolumeMappings(dict[str, dict[str, str]]):
+    """Keep SDK-managed destinations out of the public kwargs namespace."""
+
+    def __init__(self, mappings: dict[str, dict[str, str]], managed: dict[str, str]):
+        super().__init__(mappings)
+        self.managed = managed
+
+
 def _mounts(volumes: Any, tmpfs: dict[str, str]) -> dict[str, Any]:
     if not isinstance(volumes, dict):
         raise PodmanUnsupportedError("Native Podman requires volumes as a mapping")
@@ -107,6 +115,9 @@ def _mounts(volumes: Any, tmpfs: dict[str, str]) -> dict[str, Any]:
             named.append({"Name": source, "Dest": target, "Options": options})
         else:
             raise PodmanUnsupportedError("Specify an absolute bind path or valid Podman volume name")
+    if isinstance(volumes, _VolumeMappings):
+        for target, mode in volumes.managed.items():
+            named.append({"Dest": target, "Options": mode.split(",")})
     for target, size in tmpfs.items():
         opts = [f"size={size}"] if size else []
         mounts.append({"type": "tmpfs", "source": "tmpfs", "destination": target, "options": opts})
@@ -222,7 +233,7 @@ class PodmanClient(_Native):
 
     def network(
         self,
-        name: str,
+        name: str | None,
         *,
         labels: dict[str, str] | None = None,
         driver: str = "bridge",
@@ -235,8 +246,15 @@ class PodmanClient(_Native):
         if driver != "bridge":
             raise PodmanUnsupportedError("Only bridge networks are supported")
         payload = {"name": name, "labels": _labels(labels), "driver": driver, "dns_enabled": True, "internal": internal}
-        result = get_session(self.transport).create("network", name, payload)
-        return PodmanNetwork(self.transport, _id(result.get("id")), name)
+        if name is not None:
+            if not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+                raise PodmanError("Invalid explicit Podman network name")
+            result = self.transport.request("POST", "/networks/create", json_body=payload).json()
+            if not isinstance(result, dict) or result.get("name") != name:
+                raise PodmanError("Cannot verify explicit Podman network")
+            return PodmanNetwork(self.transport, _id(result.get("id")), name)
+        result = get_session(self.transport).create("network", None, payload)
+        return PodmanNetwork(self.transport, _id(result.get("id")), result["name"], result["labels"])
 
     def inspect(self, container_id: str) -> dict[str, Any]:
         return _inspect(self.transport, container_id)
@@ -318,8 +336,11 @@ def _remove(transport: PodmanTransport, path: str, *, force: bool = False) -> No
 
 
 class PodmanNetwork(_Native):
-    def __init__(self, transport: PodmanTransport, network_id: str, name: str) -> None:
+    def __init__(
+        self, transport: PodmanTransport, network_id: str, name: str, labels: dict[str, str] | None = None
+    ) -> None:
         self._transport = transport
+        self._labels = labels
         self.id = network_id
         self.name = name
         self._path = f"/networks/{network_id}"
@@ -338,11 +359,16 @@ class PodmanNetwork(_Native):
         return True
 
     def _verify(self, info: Any) -> None:
-        if not isinstance(info, dict) or info.get("id") != self.id or info.get("name") != self.name:
+        if (
+            not isinstance(info, dict)
+            or info.get("id") != self.id
+            or info.get("name") != self.name
+            or info.get("labels") != self._labels
+        ):
             raise PodmanError("Cannot verify Podman network identity")
 
     def remove(self) -> None:
-        if not self._exists():
+        if self._labels is None or not self._exists():
             return
         # Podman 5.4.2 checks attached containers by network name, not ID.
         target = f"/networks/{self.name}"

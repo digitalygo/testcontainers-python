@@ -55,8 +55,15 @@ def test_default_compat(monkeypatch):
     monkeypatch.setattr(docker, "from_env", factory)
     monkeypatch.setattr("testcontainers.core.docker_client.get_docker_auth_config", lambda: None)
     factory.return_value.api.headers = {}
+    create_network = factory.return_value.networks.create
     assert DockerClient().client is factory.return_value
     factory.assert_called_once_with()
+    with pytest.raises(PodmanUnsupportedError):
+        DockerContainer("alpine").with_managed_volume("/data")
+    with Network() as network:
+        create_network.assert_called_once()
+        assert create_network.call_args.args == (network.name,)
+    create_network.return_value.remove.assert_called_once()
 
 
 @pytest.fixture
@@ -67,7 +74,7 @@ def native(selected, monkeypatch):
     session = Mock()
     session.create.side_effect = lambda kind, name, payload: {
         "container": {"Id": CID},
-        "network": {"id": NID},
+        "network": {"id": NID, "name": "internal", "labels": {"owner": "us"}},
     }[kind]
     monkeypatch.setattr(_podman, "PodmanTransport", Mock(return_value=transport))
     monkeypatch.setattr(_podman_lifecycle, "get_session", lambda t: session)
@@ -78,6 +85,25 @@ def response(value: object = None, status: int = 200, body: bytes = b"") -> Mock
     r = Mock(status=status, body=body, headers={})
     r.json.return_value = value
     return r
+
+
+def test_explicit_network(native):
+    t, session = native
+    net = Network()
+    net.name = net.name
+    t.request.return_value = response({"id": NID, "name": net.name})
+    with net:
+        assert net.id == NID
+        net.connect(CID)
+    assert [call.args[0] for call in t.request.call_args_list] == ["POST", "POST"]
+    session.create.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["managed_volumes", "_managed_volumes", "managed"])
+def test_reserved_options(native, key):
+    with pytest.raises(PodmanUnsupportedError):
+        DockerContainer("alpine").with_kwargs(**{key: ["/data"]}).start()
+    native[1].create.assert_not_called()
 
 
 def test_create(native):
@@ -95,6 +121,7 @@ def test_create(native):
         .with_volume_mapping("/tmp/sample", "/mnt")
         .with_volume_mapping("data", "/data", "rw")
         .with_volume_mapping("external", "/share")
+        .with_managed_volume("/private")
         .with_tmpfs_mount("/cache", "16m")
         .with_command('echo "hello world"')
         .start()
@@ -102,7 +129,7 @@ def test_create(native):
     assert c.get_container_id() == CID
     assert c.get_container_host_ip() == "127.0.0.1"
     assert [call.args[0:2] for call in session.create.call_args_list] == [
-        ("network", network.name),
+        ("network", None),
         ("container", "sample"),
     ]
     assert session.create.call_args_list[0].args[2]["dns_enabled"]
@@ -115,6 +142,7 @@ def test_create(native):
     assert payload["volumes"] == [
         {"Name": "data", "Dest": "/data", "Options": ["rw"]},
         {"Name": "external", "Dest": "/share", "Options": ["ro"]},
+        {"Dest": "/private", "Options": ["rw"]},
     ]
     assert not any(call.args[1].startswith("/volumes/") for call in t.request.call_args_list)
     assert payload["mounts"][0]["options"] == ["ro"]
@@ -136,10 +164,27 @@ def test_create(native):
     assert "volumes" not in t.request.call_args.kwargs.get("query", {})
 
 
+def test_managed_network_recreate(native):
+    t, session = native
+    first = {"id": NID, "name": "first", "labels": {"owner": "us"}}
+    second = {**first, "id": CID, "name": "second"}
+    session.create.side_effect = [first, second]
+    network = Network().create()
+    with pytest.raises(PodmanError, match="already"):
+        network.create()
+    session.create.assert_called_once()
+    assert (network.name, network.id) == ("first", NID)
+    t.request.side_effect = [response(first), response(first), response([]), response(status=404)]
+    network.remove()
+    assert t.request.call_args_list[2].args == ("DELETE", "/networks/first")
+    network.create()
+    assert (network.name, network.id) == ("second", CID)
+
+
 def test_network_context_removes_by_verified_name(native):
     t, _ = native
     with Network() as network:
-        info = {"id": NID, "name": network.name}
+        info = {"id": NID, "name": network.name, "labels": {"owner": "us"}}
         t.request.side_effect = [response(info), response(info), response([{"Err": None}]), response(status=404)]
     assert [call.args for call in t.request.call_args_list] == [
         ("GET", f"/networks/{NID}/json"),
@@ -151,11 +196,11 @@ def test_network_context_removes_by_verified_name(native):
 
 
 @pytest.mark.parametrize("lookup", ["id", "name"])
-@pytest.mark.parametrize("mismatch", [{"id": CID}, {"name": "replacement"}])
+@pytest.mark.parametrize("mismatch", [{"id": CID}, {"name": "replacement"}, {"labels": {}}])
 def test_network_remove_rejects_mismatch(native, lookup, mismatch):
     t, _ = native
     network = Network().create()
-    info = {"id": NID, "name": network.name}
+    info = {"id": NID, "name": network.name, "labels": {"owner": "us"}}
     replies = [response(info)] if lookup == "name" else []
     t.request.side_effect = [*replies, response({**info, **mismatch})]
     with pytest.raises(PodmanError, match="identity"):
@@ -174,7 +219,7 @@ def test_network_remove_already_absent(native):
 def test_network_remove_requires_verified_absence(native, status):
     t, _ = native
     network = Network().create()
-    info = {"id": NID, "name": network.name}
+    info = {"id": NID, "name": network.name, "labels": {"owner": "us"}}
     t.request.side_effect = [response(info), response(info), response([], status), response(info)]
     with pytest.raises(PodmanError, match="removal"):
         network.remove()
@@ -347,7 +392,7 @@ def test_run_and_stop(native):
     with pytest.raises(PodmanError, match="removal"):
         detached.remove()
     network = Network().create()
-    info = {"id": NID, "name": network.name}
+    info = {"id": NID, "name": network.name, "labels": {"owner": "us"}}
     t.request.side_effect = [response(info), response(info), response([{"Err": "in use"}])]
     with pytest.raises(PodmanError, match="removal"):
         network.remove()

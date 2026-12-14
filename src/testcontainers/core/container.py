@@ -123,6 +123,7 @@ class DockerContainer:
             self.with_exposed_ports(*ports)
 
         self.volumes: dict[str, Mount] = {}
+        self._managed_volumes: dict[str, str] = {}
         if volumes:
             for vol in volumes:
                 self.with_volume_mapping(*vol)
@@ -269,14 +270,18 @@ class DockerContainer:
             else {}
         )
 
+        volumes = {host: {"bind": mount["bind"], "mode": mount["mode"]} for host, mount in self.volumes.items()}
+        if self._managed_volumes:
+            if not native:
+                raise PodmanUnsupportedError("Managed volumes require native Podman")
+            volumes = _podman._VolumeMappings(volumes, self._managed_volumes)
         self._container = docker_client.create(
             self.image,
             command=self._command,
             environment=self.env,
             ports=self.ports,
             name=self._name,
-            # dict is invariant: expanding fields explicitly lets mypy verify each value type.
-            volumes={host: {"bind": mount["bind"], "mode": mount["mode"]} for host, mount in self.volumes.items()},
+            volumes=volumes,
             tmpfs=self.tmpfs,
             **{**network_kwargs, **self._kwargs},
         )
@@ -351,6 +356,15 @@ class DockerContainer:
 
     def with_name(self, name: str) -> Self:
         self._name = name
+        return self
+
+    def with_managed_volume(self, container_path: str, mode: str = "rw") -> Self:
+        """Allocate a private named volume on start, cleaned up at native Podman session exit."""
+        if not isinstance(getattr(self._docker, "_native", None), _podman.PodmanClient):
+            raise PodmanUnsupportedError("Managed volumes require native Podman")
+        if not container_path.startswith("/") or mode not in ("ro", "rw"):
+            raise ValueError("Expected an absolute managed volume destination and mode ro or rw")
+        self._managed_volumes[container_path] = mode
         return self
 
     def with_volume_mapping(self, host: Union[str, PathLike[str]], container: str, mode: str = "ro") -> Self:
