@@ -105,26 +105,46 @@ def _volume_lock(deadline: float) -> Iterator[None]:
         yield
 
 
-def _volume_identity(data: dict[str, Any], name: str) -> dict[str, Any]:
-    if data.get("Name") != name or not isinstance(data.get("CreatedAt"), str) or not data["CreatedAt"]:
-        raise PodmanError("Cannot verify Podman volume identity")
-    return {k: data[k] for k in ("CreatedAt", "Driver", "Mountpoint", "Id", "ID", "Labels") if data.get(k)}
-
-
 _VOLUME_REQUIRED = ("CreatedAt", "Driver", "Mountpoint")
 _VOLUME_OPTIONAL = ("Id", "ID")
 
 
-def _volume_facts(data: dict[str, Any]) -> dict[str, Any]:
+def _provisional_volume_facts(data: dict[str, Any]) -> dict[str, Any]:
     return {k: data[k] for k in (*_VOLUME_REQUIRED, *_VOLUME_OPTIONAL) if isinstance(data.get(k), str) and data[k]}
 
 
-def _complete_volume_facts(data: dict[str, Any]) -> dict[str, Any]:
-    facts = _volume_facts(data)
-    required = set(_VOLUME_REQUIRED).union(data.keys() & _VOLUME_OPTIONAL)
-    if not required.issubset(facts):
-        raise PodmanError("Incomplete Libpod volume identity")
+def _valid_labels(labels: Any) -> bool:
+    return labels is None or (
+        isinstance(labels, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in labels.items())
+    )
+
+
+def _volume_identity(data: dict[str, Any], name: str, *, external: bool = False) -> dict[str, Any]:
+    if not _valid_name(name) or data.get("Name") != name:
+        raise PodmanError("Cannot verify Podman volume identity")
+    # Caller volumes may omit driver, mountpoint and labels. An unmounted
+    # external volume can report an empty mountpoint, never an empty ID.
+    required = ("CreatedAt",) if external else _VOLUME_REQUIRED
+    facts: dict[str, Any] = {}
+    for key in (*_VOLUME_REQUIRED, *_VOLUME_OPTIONAL):
+        if key in required or key in data:
+            value = data.get(key)
+            if not isinstance(value, str) or (not value and not (external and key == "Mountpoint")):
+                raise PodmanError("Incomplete Libpod volume identity")
+            facts[key] = value
+    labels = data.get("Labels", None if external else ...)
+    if not _valid_labels(labels):
+        raise PodmanError("Invalid Libpod inspect labels")
+    facts["Labels"] = labels.copy() if labels is not None else None
     return facts
+
+
+@dataclass
+class _Mount:
+    source: str
+    dest: str
+    external: bool
+    fingerprint: dict[str, Any]
 
 
 @dataclass
@@ -152,19 +172,19 @@ class _Intent:
             raise PodmanError("Invalid Libpod inspect response")
         return data
 
-    def _validate_inspect(self, name: Any, identity: Any, labels: Any, data: dict[str, Any]) -> None:
+    def _validate_inspect(self, name: Any, identity: Any, labels: Any, data: dict[str, Any]) -> dict[str, Any]:
         # Missing or malformed evidence is not proof of a replacement.
         if not _valid_name(name) or (self.kind != "volume" and not _valid_id(identity)):
             raise PodmanError("Invalid Libpod inspect identity")
-        if labels is not None and (
-            not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values())
-        ):
-            raise PodmanError("Invalid Libpod inspect labels")
         if self.kind == "volume":
-            # Missing known IDs and explicitly malformed IDs are inconclusive too.
-            facts = _complete_volume_facts(data)
-            if not (self.fingerprint.keys() - {"Labels"}).issubset(facts):
+            # Validate before classifying a different name or labels as a replacement.
+            facts = _volume_identity(data, name)
+            if not self.fingerprint.keys() <= facts.keys():
                 raise PodmanError("Incomplete Libpod volume inspect")
+            return facts
+        if not _valid_labels(labels):
+            raise PodmanError("Invalid Libpod inspect labels")
+        return {}
 
     def _matches_create(self, data: dict[str, Any], name: object, identity: Any, labels: dict[str, Any]) -> bool:
         # Both reserved labels bind valid create facts even without a usable
@@ -177,7 +197,7 @@ class _Intent:
         if self.kind == "volume":
             if self.create_name_conflict:
                 return False
-            self.fingerprint = _volume_facts(data)
+            self.fingerprint = _provisional_volume_facts(data)
             if any(k in data and k not in self.fingerprint for k in _VOLUME_OPTIONAL):
                 raise PodmanError("Invalid Libpod volume create identity")
             if name != self.name:
@@ -189,13 +209,12 @@ class _Intent:
         self.identity = identity
         return name == self.name
 
-    def _matches_volume(self, data: dict[str, Any]) -> bool:
-        fingerprint = _volume_identity(data, self.name)
+    def _matches_volume(self, fingerprint: dict[str, Any]) -> bool:
         # A truncated 201 can constrain the first inspect, not define its full shape.
         expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
         if fingerprint != expected:
             return False
-        self.fingerprint = {**fingerprint, "Labels": data["Labels"].copy()}
+        self.fingerprint = fingerprint
         return True
 
     def matches(self, data: Any, *, provisional: bool = False) -> bool:
@@ -209,15 +228,16 @@ class _Intent:
             labels, name, identity = data.get("labels", ...), data.get("name"), data.get("id")
         else:
             labels, name, identity = data.get("Labels", ...), data.get("Name"), data.get("Name")
-        if not provisional:
-            self._validate_inspect(name, identity, labels, data)
+        fingerprint = {} if provisional else self._validate_inspect(name, identity, labels, data)
         if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
             return False
         if provisional:
             return self._matches_create(data, name, identity, labels)
-        return self._matches_inspect(data, name, identity, labels)
+        return self._matches_inspect(fingerprint, name, identity, labels)
 
-    def _matches_inspect(self, data: dict[str, Any], name: object, identity: Any, labels: dict[str, str]) -> bool:
+    def _matches_inspect(
+        self, fingerprint: dict[str, Any], name: object, identity: Any, labels: dict[str, str]
+    ) -> bool:
         if self.create_name_conflict or name != self.name or not isinstance(identity, str):
             return False
         if self.identity and identity != self.identity:
@@ -226,7 +246,7 @@ class _Intent:
             return False
         if self.kind == "network" and self.verified and self.label_facts != labels:
             return False
-        if self.kind == "volume" and not self._matches_volume(data):
+        if self.kind == "volume" and not self._matches_volume(fingerprint):
             return False
         # A name lookup binds the ID but cannot establish visibility by ID.
         self.verified = self.kind == "volume" or bool(self.identity)
@@ -400,29 +420,31 @@ class _Ledger:
         if not payload.get("volumes"):
             return self._create(kind, name, payload)
         with _volume_lock(time.monotonic() + self.api.timeout):
-            expected = {}
+            expected = []
             volumes = [dict(mount) for mount in payload["volumes"]]
             for volume in volumes:
                 dest = volume.get("Dest")
                 if not isinstance(dest, str):
                     raise PodmanError("Invalid managed Podman volume mount")
-                if "Name" not in volume:
+                external = "Name" in volume
+                if not external:
                     data = self._allocate("volume", {})
                     source = volume["Name"] = data["Name"]
+                    fingerprint = _volume_identity(data, source)
                 else:
                     source = volume["Name"]
                     if not _valid_name(source):
                         raise PodmanError("Invalid managed Podman volume mount")
-                    data = self._explicit_volume(source)
-                expected[source, dest] = _volume_identity(data, source)
+                    fingerprint = self._explicit_volume_identity(source)
+                expected.append(_Mount(source, dest, external, fingerprint))
             return self._create(kind, name, dict(payload, volumes=volumes), expected)
 
-    def _explicit_volume(self, name: str) -> dict[str, Any]:
+    def _explicit_volume_identity(self, name: str) -> dict[str, Any]:
         # Create-on-mount is not an ownership transfer, even on a lost reply.
         lookup = _Intent("volume", name, self.session)
         existing = lookup.inspect(self.api)
         if existing is not None:
-            return existing
+            return _volume_identity(existing, name, external=True)
         try:
             result = self.api.request(
                 "POST", "/volumes/create", json_body={"Name": name, "IgnoreIfExists": True}, statuses=(201,)
@@ -431,13 +453,12 @@ class _Ledger:
             lookup.reconcile(self.api, time.monotonic() + 3)
             raise
         current = lookup.inspect(self.api)
-        if (
-            not isinstance(result, dict)
-            or current is None
-            or _volume_identity(result, name) != _volume_identity(current, name)
-        ):
+        if not isinstance(result, dict) or current is None:
             raise PodmanError("Podman volume changed during create")
-        return current
+        fingerprint = _volume_identity(current, name, external=True)
+        if _volume_identity(result, name, external=True) != fingerprint:
+            raise PodmanError("Podman volume changed during create")
+        return fingerprint
 
     def _allocate(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         first = _new_name()
@@ -454,13 +475,14 @@ class _Ledger:
         kind: str,
         name: str,
         payload: dict[str, Any],
-        expected: dict[tuple[str, str], dict[str, Any]] | None = None,
+        expected: list[_Mount] | None = None,
     ) -> dict[str, Any]:
         item = _Intent(kind, name, self.session)
         existing = item.inspect(self.api)
         if existing is not None:
             if kind == "volume":
-                _volume_identity(existing, name)
+                # An existing occupant is not a managed allocation.
+                _volume_identity(existing, name, external=True)
                 raise _Collision("Podman volume name already exists")
             if kind == "network" and existing.get("name") == name and _valid_id(existing.get("id")):
                 raise _Collision("Podman network name already exists")
@@ -489,9 +511,7 @@ class _Ledger:
                 item.reconcile(self.api, time.monotonic() + 3)
             raise
 
-    def _confirm(
-        self, item: _Intent, result: Any, expected: dict[tuple[str, str], dict[str, Any]] | None
-    ) -> dict[str, Any]:
+    def _confirm(self, item: _Intent, result: Any, expected: list[_Mount] | None) -> dict[str, Any]:
         kind, name = item.kind, item.name
         if not isinstance(result, dict):
             raise PodmanError("Invalid Libpod create response")
@@ -502,12 +522,8 @@ class _Ledger:
                 current = item.inspect(self.api)
                 if (
                     current
-                    and "Labels" in result
-                    and "Labels" in current
-                    and result["Labels"] == current["Labels"]
-                    and _foreign(result["Labels"], item)
-                    and result.get("Name") == current.get("Name") == name
-                    and _complete_volume_facts(result) == _complete_volume_facts(current)
+                    and _foreign(result.get("Labels", ...), item)
+                    and _volume_identity(result, name) == _volume_identity(current, name)
                 ):
                     raise _Collision("Podman volume name already exists")
                 raise PodmanError("Cannot verify Podman volume create response")
@@ -526,8 +542,9 @@ class _Ledger:
             self._verify_mounts(current, expected)
         return result if kind == "container" else current
 
-    def _verify_mounts(self, current: dict[str, Any], expected: dict[tuple[str, str], dict[str, Any]]) -> None:
-        for (source, dest), fingerprint in expected.items():
+    def _verify_mounts(self, current: dict[str, Any], expected: list[_Mount]) -> None:
+        for entry in expected:
+            source, dest = entry.source, entry.dest
             if not any(
                 isinstance(mount, dict)
                 and mount.get("Type") == "volume"
@@ -537,7 +554,7 @@ class _Ledger:
             ):
                 raise PodmanError("Cannot verify Podman container volume mount")
             volume = _Intent("volume", source, self.session).inspect(self.api)
-            if volume is None or _volume_identity(volume, source) != fingerprint:
+            if volume is None or _volume_identity(volume, source, external=entry.external) != entry.fingerprint:
                 raise PodmanError("Podman volume changed during container create")
 
     def cleanup(self) -> None:

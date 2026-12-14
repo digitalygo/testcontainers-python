@@ -587,6 +587,63 @@ def test_managed_destination_is_resolved_before_container_post(monkeypatch: pyte
     assert api.deleted == ["container", "volume"]
 
 
+@pytest.mark.parametrize("alias", ["Id", "ID"])
+@pytest.mark.parametrize("value", [..., "opaque", None, False, 0, "", [], {}, [1]])
+@pytest.mark.parametrize("stage", ["managed", "named", "existing", "reply", "readback"])
+def test_mount_identity(stage: str, alias: str, value: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Inspected(MountDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            reply = super().request(method, path, **kwargs)
+            if not path.startswith("/volumes/") or method == "DELETE" or reply.status == 404:
+                return reply
+            after = "container" in self.objects
+            inject = (
+                (stage in ("managed", "named") and after)
+                or (stage == "reply" and method == "POST")
+                or stage == "existing"
+                or (stage == "readback" and method == "GET" and not after)
+            )
+            if value is not ... and (value == "opaque" or inject):
+                return Reply({**reply.json(), alias: value}, reply.status)
+            return reply
+
+    monkeypatch.setattr(life, "_new_name", lambda: "volume")
+    api = Inspected(("existing" if stage in ("named", "existing") else "owned", "owned", "owned"))
+    ledger = life._Ledger(api)
+    ledger.ready()
+    payload = {**NAMED, "volumes": [{"Dest": "/data"}]} if stage == "managed" else NAMED
+    valid = value is ... or value == "opaque"
+    if valid:
+        ledger.create("container", "container", payload)
+    else:
+        with pytest.raises(PodmanError):
+            ledger.create("container", "container", payload)
+    retained = ["container"] if valid or stage in ("managed", "named") else []
+    if stage == "managed":
+        retained.insert(0, "volume")
+    assert [item.kind for item in ledger.intents] == retained
+    ledger.cleanup()
+    assert api.deleted == retained[::-1]
+    assert list(api.objects) == ([] if stage == "managed" else ["volume"])
+
+
+@pytest.mark.parametrize("labels", [None, {}, {"user": "ok"}, False, [], {"user": 0}])
+def test_external_mount_labels(labels: object) -> None:
+    api = MountDaemon(("existing", "owned", "owned"))
+    api.objects["volume"].update(Labels=labels, Mountpoint="")
+    ledger = life._Ledger(api)
+    ledger.ready()
+    if labels is None or labels in ({}, {"user": "ok"}):
+        ledger.create("container", "container", NAMED)
+        assert [item.kind for item in ledger.intents] == ["container"]
+    else:
+        with pytest.raises(PodmanError):
+            ledger.create("container", "container", NAMED)
+        assert not ledger.intents
+    ledger.cleanup()
+    assert list(api.objects) == ["volume"]
+
+
 @pytest.mark.parametrize("outcome", ["owned", "lost"])
 def test_explicit_create_is_never_owned(outcome: str) -> None:
     api = MountDaemon((outcome, "owned", "owned"))
