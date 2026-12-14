@@ -183,8 +183,12 @@ Native Compose reads exactly one local YAML file from `context` (which must be a
 - **Single file selection**: omit `compose_file_name` to auto-detect the single matching file among `compose.yaml`, `compose.yml`, `docker-compose.yaml`, and `docker-compose.yml` (directories with more than one match or any `.override.` file are rejected), or pass `compose_file_name` as a single local YAML basename (`*.yml` or `*.yaml`, regular file up to 256 KiB, UTF-8, no symlinks).
 - **Closed YAML subset**: YAML anchors, aliases, tags, directives, duplicate mapping keys, NUL bytes, and `$` variable interpolation are rejected.
 - **Top-level keys**: only `services` (required, non-empty), optional `networks` (at most one external network definition), and optional `volumes` (1 to 32 managed volume declarations) are allowed.
-- **Service keys**: service names must be lowercase DNS labels (`[a-z][a-z0-9-]*`). Each service supports only:
-  - `image` (required): image reference up to 255 characters (with registry port `<= 65535` if specified). With `pull=False` (the default), every referenced image must already exist in the local Podman image cache; with `pull=True`, missing images are pulled over Libpod after preflight validation.
+- **Service keys**: service names must be lowercase DNS labels (`[a-z][a-z0-9-]*`). Each service must specify either `image` or `build` (never both), and supports only:
+  - `image` (required unless `build` is set): image reference up to 255 characters (with registry port `<= 65535` if specified). With `pull=False` (the default), every referenced image must already exist in the local Podman image cache; with `pull=True`, missing images are pulled over Libpod after preflight validation.
+  - `build` (optional, at most one service per Compose file, cannot be combined with `image` or `pull=True`): either a string `"<subdir>"` or a mapping `{context: "<subdir>"}` naming a single direct child subdirectory of `context` (`[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}`, on the same filesystem mount, no symlinks). That subdirectory must contain only one entry: a regular, single-link (`st_nlink == 1`), non-symlink `Dockerfile` (up to 4096 bytes, ASCII, on the same mount; `Containerfile` is not accepted). The `Dockerfile` must contain exactly two lines (with an optional trailing newline):
+    1. `FROM docker.io/library/<repo>:<tag>` where `<repo>` matches `[a-z0-9]+(?:-[a-z0-9]+)*`, `<tag>` matches `[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}`, and the full reference is at most 255 characters.
+    2. `LABEL <key>=<value>` where `<key>` matches `[a-z][a-z0-9_-]{0,62}` and `<value>` matches `[a-zA-Z0-9_.-]{1,128}`.
+    By default `build=False` on `DockerCompose`; a service with `build` is built whether `build=False` or `build=True` is passed, while passing `build=True` without a `build` service is rejected.
   - `command` (optional): non-empty list of non-empty strings (argv form).
   - `ports` (optional): list of unique container TCP ports (`1` to `65535`, or strings such as `"127.0.0.1::80/tcp"`). Every port is published on a dynamically allocated `127.0.0.1` loopback TCP port.
   - `networks` (optional): defaults to `["default"]`, or `["default", "<external_key>"]` when attaching to the declared external network.
@@ -201,8 +205,9 @@ Native Compose reads exactly one local YAML file from `context` (which must be a
 ### Images and managed volumes
 
 - **Image pulling (`pull`)**: `pull=False` (default) is cache-only and fails before creating project resources if any referenced image is missing locally. `pull=True` checks the local cache first and pulls only missing images over the Libpod socket after all preflight checks (YAML validation, options, external network verification, and local registry auth overrides for every missing image) succeed, without invoking a CLI. Pulled images stay in the local Podman cache, including when a subsequent image pull or later startup step fails or after teardown. Registry authentication uses the same semantics as `DockerContainer`: the Podman service's registry credentials by default, or `REGISTRY_AUTH_FILE` for a fully qualified image with an inline `auths` entry. Application or `env_file` secrets are never forwarded.
+- **Private native Compose builds (`build`)**: when one service declares `build`, `pull=False` (the default) is required and the `FROM` base image must already exist in the local Podman cache as an OCI image (`application/vnd.oci.image.manifest.v1+json`) with an engine-reported size up to 96 MiB and no `ONBUILD` metadata. Because Podman's inspect projection alone cannot rule out inherited Docker fields, the SDK also fetches the image's raw `oci-archive` over Libpod (subject to the 64 MiB transport limit), reads plain tar headers only (up to 128 entries; no compression, links, sparse data, or extended headers), extracts `blobs/sha256/<id>` up to 256 KiB, verifies its SHA-256 digest matches the 64-character hex image ID, and rejects any `OnBuild` key (case-insensitive) in the raw config root, `config`, or hidden Docker `container_config` fields (as well as ambiguous `containerconfig` keys). The SDK then rewrites `FROM` to that verified 64-character hex ID in an in-memory USTAR `Dockerfile` archive and submits `POST /build` directly over Libpod with `pullpolicy=never`, `networkmode=NetworkDisabled`, an explicit private disabled network namespace (`nsoptions=[{"Name":"network","Host":false,"Path":""}]`), `layers=false`, and `rm=true` (no network access, no registry credentials, and no CLI fallback). This enforces the bounded two-line recipe and disables build networking rather than providing a blanket OCI sandbox guarantee; never place secrets in `Dockerfile` labels. Each build is tagged with a unique SDK-internal tag (`localhost/tc-<48-hex>:private`, verified absent beforehand) and labeled with the project session label, a unique per-build marker label, and the recipe's `LABEL`. Before creating the service container, the SDK confirms the built image by both tag and 64-character hex ID and verifies that the created container uses that exact image ID.
 - **Project-private managed volumes**: each declared top-level volume allocates one private `local` volume with an SDK-generated ULID name (`tc-<ULID>`) for that project. Multiple services in the same project can mount the same declared volume key to share data within the project. Image `VOLUME` declarations are ignored and do not create implicit anonymous volumes.
-- **Rejected volume and build paths**: existing external or caller-specified named volumes are intentionally rejected because Podman's container create API implicitly auto-creates missing named volumes on mount, which can violate borrow-only semantics. Image builds (`build=True`, `quiet_build=True`, or service `build` keys) remain unsupported because the existing `DockerImage` primitive cannot verify ownership/private output and a Compose build context.
+- **Rejected volume and build paths**: existing external or caller-specified named volumes are intentionally rejected because Podman's container create API implicitly auto-creates missing named volumes on mount, which can violate borrow-only semantics. Arbitrary `Dockerfile` instructions, `Containerfile`, multi-file or remote build contexts, multiple `build` services in one Compose file, combining `build` with `image` or `pull=True`, `build=True` without a `build` service, `quiet_build=True`, and base images exceeding the 96 MiB size, 64 MiB archive transport, 128-entry tar, or 256 KiB config limits are rejected with `PodmanUnsupportedError` or `PodmanError`.
 
 ### Minimal two-service example
 
@@ -255,18 +260,60 @@ with compose:
         assert response.status == 200
 ```
 
+### Bounded private build example
+
+With `pull=False` (default), pull the cached base image first:
+
+```bash
+podman pull docker.io/library/nginx:alpine
+```
+
+Create `compose.yaml` with one build-only service (no `image` key) and `app/Dockerfile` in a direct child directory:
+
+```yaml
+services:
+  web:
+    build: app
+    ports:
+      - "127.0.0.1::80/tcp"
+```
+
+```dockerfile
+FROM docker.io/library/nginx:alpine
+LABEL role=web
+```
+
+Run `DockerCompose` with `TESTCONTAINERS_PROVIDER=podman` and `pull=False` (the default):
+
+```python
+from pathlib import Path
+from urllib.request import urlopen
+
+from testcontainers.compose import DockerCompose
+from testcontainers.core.wait_strategies import HttpWaitStrategy
+
+compose = DockerCompose(Path("path/to/compose/directory"), build=True).waiting_for(
+    {"web": HttpWaitStrategy(80).with_startup_timeout(10)}
+)
+
+with compose:
+    host, port = compose.get_service_host_and_port("web", 80)
+    with urlopen(f"http://{host}:{port}/", timeout=5) as response:
+        assert response.status == 200
+```
+
 ### Lifecycle, cancellation, and crash boundaries
 
 - **Private project lease**: each `DockerCompose` instance owns one private project session and EOF lease, separate from the default process session.
-- **Startup rollback**: if `start()` fails or is interrupted (including `KeyboardInterrupt` during container startup or `waiting_for(...)`), `start()` rolls back by calling `stop()` to remove the project's containers, private bridge, and private managed volumes. Any images pulled into the local cache are retained.
-- **Teardown and no retention**: `stop()` (or exiting the `with` block) removes all containers, the private bridge, and all private managed volumes created for the project, leaving any borrowed external bridge untouched. Volume retention (`keep_volumes=True`) is unsupported.
+- **Startup rollback**: if `start()` fails or is interrupted (including `KeyboardInterrupt` during build, container startup, or `waiting_for(...)`), `start()` rolls back by calling `stop()` to remove the project's containers, private bridge, private managed volumes, and any private built image. Cached base images and caller-created images remain intact.
+- **Teardown and no retention**: `stop()` (or exiting the `with` block) removes all containers, the private bridge, and all private managed volumes created for the project, leaving any borrowed external bridge untouched. If container creation for a build-backed service failed with Libpod's exact HTTP 404 `ErrImageUnknown` response (`no such image: <image>: image not known`), the helper treats that allocation as a terminal rejection (no container reconciliation or delete call is issued), confirms `no such container` by name, and proceeds to remove the private built image. By contrast, for any ambiguous container creation failure, any unverified container absence (by ID and name for created containers, or remaining `ancestor` references), or any unacknowledged `DELETE /images/remove` error, the helper does not retry, force-delete, or prune the image and reports incomplete cleanup. When all absence checks pass, the helper removes the private built image with `noprune=true` and `force=false` and verifies both its ID and private tag are absent. Volume and built-image retention (`keep_volumes=True`) is unsupported, and caller-owned images and cached base images are left untouched.
 - **Process ownership**: a native Compose project cannot be used across `os.fork()`. Calling `stop()` or `get_containers()` from a child process raises `PodmanError`.
-- **Crash cleanup**: if the Python process terminates abruptly, closing the private lease triggers bounded cleanup of the project's owned containers, private bridge, and private managed volumes when possible, subject to helper and socket availability and the native retry window.
+- **Crash cleanup**: if the Python process terminates abruptly, closing the private lease triggers bounded cleanup of the project's owned containers, private bridge, private managed volumes, and private built image when possible, subject to helper and socket availability and the native retry window.
 
 ### Unsupported options and methods
 
 Native Compose never falls back to `docker compose`, `podman compose`, or a Docker compatibility client. The following raise `PodmanUnsupportedError`:
 
-- **Constructor options**: `build=True`, `keep_volumes=True`, `quiet_pull=True`, `quiet_build=True`, `profiles`, `env_file`, `services`, `docker_command_path`, and `wait=False` (`wait=True` is required).
-- **Compose features**: building images (`build`), merging multiple Compose files, implicit `.override.` files, environment variable interpolation (`$`), external or caller-specified volumes, bind mounts, non-empty volume configurations, and arbitrary Compose keys.
+- **Constructor options**: `keep_volumes=True`, `quiet_pull=True`, `quiet_build=True`, `profiles`, `env_file`, `services`, `docker_command_path`, `wait=False` (`wait=True` is required), `build=True` without a `build` service, and `pull=True` when a service uses `build`.
+- **Compose features**: multiple `build` services, combining `build` with `image`, `Containerfile` or arbitrary `Dockerfile` recipes, remote/parent/symlinked build contexts, merging multiple Compose files, implicit `.override.` files, environment variable interpolation (`$`), external or caller-specified volumes, bind mounts, non-empty volume configurations, and arbitrary Compose keys.
 - **Methods**: `get_logs()`, `ComposeContainer.get_logs()`, `exec_in_container()`, `get_config()`, `ComposeContainer.get_container_info()` (Docker inspect), `stop(down=False)`, `docker_compose_command()`, and `compose_command_property`.

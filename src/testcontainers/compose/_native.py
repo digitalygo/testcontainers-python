@@ -80,6 +80,11 @@ class Project:
         external = _borrow(client, spec.external) if spec.external else None
         _images(client, spec.services, compose.pull)
         self.session = life.project_session(transport)
+        images = {
+            s.name: podman._id(self.session.create("build", None, {"recipe": s.recipe}).get("Id"))
+            for s in spec.services
+            if s.recipe
+        }
         default = self.session.create("network", None, {"driver": "bridge", "dns_enabled": True})
         network_id = _network(default, default["name"], dns=True)
         volumes = {key: self.session.create("volume", None, {})["Name"] for key in spec.volumes}
@@ -92,7 +97,7 @@ class Project:
                 networks[external] = {}
                 expected[spec.external] = external
             payload: dict[str, Any] = {
-                "image": service.image,
+                "image": images.get(service.name, service.image),
                 "image_volume_mode": "ignore",
                 "volumes": [
                     {"Name": volumes[m.source], "Dest": m.destination, "Options": [m.mode]} for m in service.mounts
@@ -107,6 +112,8 @@ class Project:
             result = self.session.create("container", name, payload)
             container = podman.PodmanContainer(transport, podman._id(result.get("Id")), name)
             self.containers[service.name] = (service, container)
+            if service.recipe and client.inspect(container.id).get("Image") != images[service.name]:
+                raise PodmanError("Unexpected Compose build image")
             container.start()
             attached = container.attrs["NetworkSettings"]["Networks"]
             if {n: v["NetworkID"] for n, v in attached.items()} != expected:

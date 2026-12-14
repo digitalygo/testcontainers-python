@@ -32,9 +32,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
+from testcontainers.core._podman_build import BuildIntent, rejected_create
 from testcontainers.core._podman_transport import PodmanError, PodmanTransport
 
-_Kind = Literal["container", "network", "volume"]
+_Kind = Literal["container", "network", "volume", "build"]
 _ORDER = ("container", "network", "volume")
 _SESSION = "org.testcontainers.podman.session"
 _TOKEN = "org.testcontainers.podman.resource"
@@ -160,6 +161,7 @@ class _Intent:
     label_facts: dict[str, str] = field(default_factory=dict)
     verified: bool = False
     create_name_conflict: bool = False
+    rejected: bool = False
 
     @property
     def path(self) -> str:
@@ -401,6 +403,7 @@ class _Ledger:
         self.project = project
         self.session = secrets.token_hex(24)
         self.intents: list[_Intent] = []
+        self.build: BuildIntent | None = None
         self.armed = False
         self.closed = False
 
@@ -411,6 +414,12 @@ class _Ledger:
         self.armed = True
 
     def create(self, kind: str, name: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.armed and self.project and kind == "build":
+            recipe = payload.get("recipe")
+            if self.build or name is not None or not isinstance(recipe, str) or len(payload) != 1:
+                raise PodmanError("Invalid private build request")
+            self.build = BuildIntent(self.api, recipe, _SESSION, self.session)
+            return {"Id": self.build.submit()}
         if not self.armed or kind not in _ORDER:
             raise PodmanError("Invalid managed Podman create or inactive cleanup helper")
         if kind != "container":
@@ -515,9 +524,12 @@ class _Ledger:
             body.update(name=name, labels=labels)
         self.intents.append(item)
         try:
-            response = self.api.request(
-                "POST", f"/{kind}s/create", json_body=body, statuses=(200, 409) if kind == "network" else (201,)
-            )
+            statuses = (201, 404) if kind == "container" and self.project and self.build else (201,)
+            statuses = (200, 409) if kind == "network" else statuses
+            response = self.api.request("POST", f"/{kind}s/create", json_body=body, statuses=statuses)
+            if response.status == 404 and 404 in statuses:
+                item.rejected = rejected_create(response.body, body.get("image"))
+                raise PodmanError("Libpod request failed with HTTP 404", 404)
             if kind == "network" and response.status == 409:
                 _network_conflict(self.api, item, response.json())
             return self._confirm(item, response.json(), expected)
@@ -525,7 +537,7 @@ class _Ledger:
             self.intents.remove(item)
             raise
         except PodmanError:
-            if kind != "container" or expected:
+            if not item.rejected and (kind != "container" or expected):
                 item.reconcile(self.api, time.monotonic() + 3)
             raise
 
@@ -597,7 +609,7 @@ class _Ledger:
         complete = True
         for kind in _ORDER:
             intents = reversed(self.intents) if project else iter(self.intents)
-            pending = [item for item in intents if item.kind == kind]
+            pending = [item for item in intents if item.kind == kind and not item.rejected]
             deadline = time.monotonic() + 15
             delay = 0.05
             while pending and time.monotonic() < deadline:
@@ -618,9 +630,32 @@ class _Ledger:
             else:
                 complete = not pending
 
+        if self.build and complete:
+            complete = self._cleanup_build(self.build)
+
         # Finish every ordinary sweep before waiting on any sibling. Only a
         # verified attachment renews the retry budget, independently per item.
         return self._wait_for_detach(deferred) and complete
+
+    def _cleanup_build(self, build: BuildIntent) -> bool:
+        # The normal sweep retires foreign occupants too. That is not
+        # authoritative absence and cannot authorize image removal.
+        try:
+            end = time.monotonic() + 15
+            for item in self.intents:
+                if item.kind != "container":
+                    continue
+                if item.rejected:
+                    if not build.container_absent(item.name, end):
+                        return False
+                    continue
+                if not item.verified or not _valid_id(item.identity):
+                    return False
+                if not all(build.container_absent(key, end) for key in (item.identity, item.name)):
+                    return False
+            return build.remove()
+        except PodmanError:
+            return False
 
     def _wait_for_detach(self, deferred: list[_Intent]) -> bool:
         complete = True

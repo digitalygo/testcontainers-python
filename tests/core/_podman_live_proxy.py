@@ -12,7 +12,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 PREFIX = "/v5.4.2/libpod/"
 
@@ -24,6 +24,11 @@ class Recorder(socketserver.ThreadingUnixStreamServer):
         self.rejected: list[str] = []
         self.created: dict[tuple[str, str], dict[str, str]] = {}
         self.volume_birth: dict[str, str] = {}
+        self.private_builds = False
+        self.hold_build = threading.Event()
+        self.release_build = threading.Event()
+        self.committed = threading.Event()
+        self.removed_images: list[str] = []
         super().__init__(str(path), Handler)
 
     def handle_error(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:
@@ -34,6 +39,39 @@ class Recorder(socketserver.ThreadingUnixStreamServer):
 class Handler(socketserver.StreamRequestHandler):
     server: Recorder
     timeout = 60
+
+    def check_build(self, pid: int, method: str, path: str, target: bytes, headers: http.client.HTTPMessage) -> None:
+        assert not any("auth" in k.lower() for k in headers)
+        assert not path.endswith(("/pull", "/exec", "/prune"))
+        query = parse_qs(target.decode().partition("?")[2], keep_blank_values=True)
+        if path.endswith("/get"):
+            assert method == "GET"
+            assert query == {"format": ["oci-archive"]}
+            assert re.fullmatch(r"images/[a-f0-9]{64}/get", path.removeprefix(PREFIX))
+            assert (pid, "GET", path.removeprefix(PREFIX).removesuffix("get") + "json") in self.server.routes
+        if path == PREFIX + "build":
+            assert any(p == pid and route.endswith("/get") for p, _, route in self.server.routes)
+            assert query["nsoptions"] == ['[{"Name":"network","Host":false,"Path":""}]']
+            assert query["pullpolicy"] == ["never"]
+            assert query["networkmode"] == ["NetworkDisabled"]
+            assert set(query) == {
+                "pullpolicy",
+                "networkmode",
+                "nsoptions",
+                "dockerfile",
+                "layers",
+                "rm",
+                "labels",
+                "outputformat",
+                "t",
+            }
+        if method == "DELETE" and path.startswith(PREFIX + "images/"):
+            (uid,) = query.pop("images")
+            assert re.fullmatch("[a-f0-9]{64}", uid)
+            assert query == {"noprune": ["true"], "force": ["false"]}
+            assert path == PREFIX + "images/remove"
+            assert (pid, "GET", f"images/{uid}/json") in self.server.routes
+            self.server.removed_images.append(uid)
 
     def handle(self) -> None:
         raw = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
@@ -65,6 +103,8 @@ class Handler(socketserver.StreamRequestHandler):
         if method == "POST" and path.removeprefix(PREFIX) in ("containers/create", "volumes/create", "networks/create"):
             request = {key.lower(): value for key, value in json.loads(body).items()}
             self.server.created[path.split("/")[-2], request["name"]] = request["labels"]
+        if self.server.private_builds:
+            self.check_build(pid, method, path, match[2], headers)
         if not headers.get("Upgrade"):
             del headers["Connection"]
             headers["Connection"] = "close"
@@ -77,6 +117,14 @@ class Handler(socketserver.StreamRequestHandler):
                 + b"\r\n"
                 + body
             )
+            if path == PREFIX + "build" and self.server.hold_build.is_set():
+                # Withhold the HTTP acknowledgement after the engine completed.
+                with suppress(ConnectionResetError):
+                    while daemon.recv(65536):
+                        pass
+                self.server.committed.set()
+                assert self.server.release_build.wait(20)
+                return
             # Buildah can reset the socket after sending the final chunk. The
             # consumer still validates HTTP framing and the full response.
             with suppress(ConnectionResetError):
