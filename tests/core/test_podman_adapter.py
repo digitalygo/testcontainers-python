@@ -38,9 +38,9 @@ def selected(monkeypatch):
         monkeypatch.setattr(obj, method, Mock(side_effect=AssertionError(method)))
 
 
-def test_compose_unsupported(selected):
+def test_compose_cli_unsupported(selected):
     with pytest.raises(PodmanUnsupportedError, match="Compose"):
-        DockerCompose(".")
+        DockerCompose(".").docker_compose_command()
 
 
 def test_detect_without_docker(selected):

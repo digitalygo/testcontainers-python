@@ -1,4 +1,4 @@
-"""One host helper per process and Libpod socket, with a private EOF lease.
+"""One host helper per process and Libpod socket or isolated Compose project, with a private EOF lease.
 
 Only the helper posts managed creates. Its serial loop cannot observe EOF
 between sending a create and journaling its outcome. Even a lost response
@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -557,12 +558,14 @@ class _Ledger:
             if volume is None or _volume_identity(volume, source, external=entry.external) != entry.fingerprint:
                 raise PodmanError("Podman volume changed during container create")
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, project: bool = False) -> bool:
         self.armed = False
         self.closed = True
         deferred = []
+        complete = True
         for kind in _ORDER:
-            pending = [item for item in self.intents if item.kind == kind]
+            intents = reversed(self.intents) if project else iter(self.intents)
+            pending = [item for item in intents if item.kind == kind]
             deadline = time.monotonic() + 15
             delay = 0.05
             while pending and time.monotonic() < deadline:
@@ -580,12 +583,15 @@ class _Ledger:
                     delay = min(1.0, delay * 2)
             if kind != "container":
                 deferred.extend(pending)
+            else:
+                complete = not pending
 
         # Finish every ordinary sweep before waiting on any sibling. Only a
         # verified attachment renews the retry budget, independently per item.
-        self._wait_for_detach(deferred)
+        return self._wait_for_detach(deferred) and complete
 
-    def _wait_for_detach(self, deferred: list[_Intent]) -> None:
+    def _wait_for_detach(self, deferred: list[_Intent]) -> bool:
+        complete = True
         waiting = [(item, time.monotonic() + 15) for item in deferred]
         while waiting:
             again = []
@@ -603,9 +609,12 @@ class _Ledger:
                     pass
                 if time.monotonic() < deadline:
                     again.append((item, deadline))
+                else:
+                    complete = False
             waiting = again
             if waiting:
                 time.sleep(5)
+        return complete
 
 
 def _frame(message: dict[str, Any]) -> bytes:
@@ -658,10 +667,14 @@ def _serve() -> None:
             channel.close()
             while lease.recv(1):
                 pass
-            ledger.cleanup()
+            project = sys.argv[5] == "project"
+            if not ledger.cleanup(project=project) and project:
+                raise SystemExit(1)
 
 
 class PodmanSession:
+    _scope = "default"
+
     def __init__(self, transport: PodmanTransport):
         self._jobs: queue.SimpleQueue[tuple[bytes, float, Future[dict[str, Any]]] | None] = queue.SimpleQueue()
         self._timeout = transport.timeout
@@ -681,6 +694,7 @@ class PodmanSession:
                         transport.socket_path,
                         str(transport.timeout),
                         str(reader.fileno()),
+                        self._scope,
                     ],
                     pass_fds=(peer.fileno(), reader.fileno()),
                     start_new_session=True,
@@ -743,15 +757,43 @@ class PodmanSession:
         return result
 
 
+class _ProjectSession(PodmanSession):
+    """A separate lease. Helper exit acknowledges the sweep, even after an interrupted create."""
+
+    _scope = "project"
+    _owner: int
+
+    def close(self) -> None:
+        if self._owner != os.getpid():
+            raise PodmanError("Cannot close an inherited Podman project")
+        self._lease.close()
+        try:
+            status = self._process.wait(timeout=7 * self._timeout + 60)
+        except subprocess.TimeoutExpired as exc:
+            raise PodmanError("Podman project cleanup still pending") from exc
+        if status:
+            raise PodmanError("Podman project cleanup incomplete")
+
+
+def project_session(transport: PodmanTransport) -> _ProjectSession:
+    with _lock:
+        session = _ProjectSession(transport)
+        session._owner = os.getpid()
+        _projects.add(session)
+        return session
+
+
+_projects: weakref.WeakSet[_ProjectSession] = weakref.WeakSet()
 _sessions: dict[str, PodmanSession] = {}
 _lock = threading.Lock()
 
 
 def _after_fork() -> None:
-    for session in _sessions.values():
+    for session in (*_sessions.values(), *_projects):
         session._channel.close()
         session._lease.close()
     _sessions.clear()
+    _projects.clear()
     _lock.release()
 
 

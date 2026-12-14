@@ -39,6 +39,7 @@ dependencies = [
   "wrapt",
   "typing-extensions",
   "python-dotenv",
+  "pyyaml>=6.0.3",
 ]
 
 [project.urls]

@@ -171,3 +171,85 @@ The container information is lazy-loaded and cached, so subsequent calls to `get
 6. Consider using profiles for different test scenarios
 7. Clean up volumes when not needed
 8. Use specific service names in your tests
+
+## Native rootless Podman
+
+By default, `DockerCompose` invokes the `docker compose` or `podman compose` CLI. On Linux rootless Podman, setting `TESTCONTAINERS_PROVIDER=podman` selects a bounded native Compose implementation that talks directly to the Libpod API socket without `DOCKER_HOST`, a Compose CLI, or a Docker compatibility client. See [native rootless Podman](../system_requirements/docker.md#native-rootless-podman) for socket and API version requirements.
+
+### Supported YAML file and schema
+
+Native Compose reads exactly one local YAML file from `context` (which must be a real directory, not a symlink):
+
+- **Single file selection**: omit `compose_file_name` to auto-detect the single matching file among `compose.yaml`, `compose.yml`, `docker-compose.yaml`, and `docker-compose.yml` (directories with more than one match or any `.override.` file are rejected), or pass `compose_file_name` as a single local YAML basename (`*.yml` or `*.yaml`, regular file up to 256 KiB, UTF-8, no symlinks).
+- **Closed YAML subset**: YAML anchors, aliases, tags, directives, duplicate mapping keys, NUL bytes, and `$` variable interpolation are rejected.
+- **Top-level keys**: only `services` (required, non-empty) and optional `networks` (at most one external network definition) are allowed.
+- **Service keys**: service names must be lowercase DNS labels (`[a-z][a-z0-9-]*`). Each service supports only:
+  - `image` (required): image reference up to 255 characters. Every referenced image must already exist in the local Podman image cache.
+  - `command` (optional): non-empty list of non-empty strings (argv form).
+  - `ports` (optional): list of unique container TCP ports (`1` to `65535`, or strings such as `"127.0.0.1::80/tcp"`). Every port is published on a dynamically allocated `127.0.0.1` loopback TCP port.
+  - `networks` (optional): defaults to `["default"]`, or `["default", "<external_key>"]` when attaching to the declared external network.
+- **External network**: an optional top-level `networks` mapping with one key (not `default`) containing `external: true` and `name: <existing-bridge-name>`. At least one service must attach to it.
+
+### Networking and port resolution
+
+- **Private DNS alias**: each native Compose project creates one private bridge network (`default`) with `dns_enabled: true`. Every service joins it with its service name as a DNS alias so services can reach one another by name (for example `http://web/`).
+- **Dynamic loopback TCP ports**: published ports always bind to `127.0.0.1` on an ephemeral host port. Use `get_service_host()`, `get_service_port()`, `get_service_host_and_port()`, or `container.get_exposed_port()` to read the mapped address and port.
+- **Borrowed external bridge**: when an external network is declared, native Compose verifies that the existing network uses `driver == "bridge"`, records its network ID, and re-verifies that the name still resolves to the same ID before attaching any service. The borrowed network is never created or deleted by Testcontainers.
+
+### Minimal two-service example
+
+Pull the required images into the local Podman cache before running the test:
+
+```bash
+podman pull docker.io/library/nginx:alpine docker.io/library/alpine:3.23
+```
+
+Create a `compose.yaml` file in your test directory:
+
+```yaml
+services:
+  web:
+    image: docker.io/library/nginx:alpine
+    ports:
+      - "127.0.0.1::80/tcp"
+  peer:
+    image: docker.io/library/alpine:3.23
+    command:
+      - sleep
+      - "120"
+```
+
+Run `DockerCompose` with `TESTCONTAINERS_PROVIDER=podman` and a wait strategy for the mapped port:
+
+```python
+from pathlib import Path
+from urllib.request import urlopen
+
+from testcontainers.compose import DockerCompose
+from testcontainers.core.wait_strategies import HttpWaitStrategy
+
+compose = DockerCompose(Path("path/to/compose/directory")).waiting_for(
+    {"web": HttpWaitStrategy(80).with_startup_timeout(10)}
+)
+
+with compose:
+    host, port = compose.get_service_host_and_port("web", 80)
+    with urlopen(f"http://{host}:{port}/", timeout=5) as response:
+        assert response.status == 200
+```
+
+### Lifecycle, cancellation, and crash boundaries
+
+- **Private project lease**: each `DockerCompose` instance owns one private project session and EOF lease, separate from the default process session.
+- **Startup rollback**: if `start()` fails or is interrupted (including `KeyboardInterrupt` during container startup or `waiting_for(...)`), `start()` rolls back by calling `stop()` to remove the project's containers and private bridge.
+- **Teardown**: `stop()` (or exiting the `with` block) removes all containers and the private bridge created for the project, leaving any borrowed external bridge untouched.
+- **Process ownership**: a native Compose project cannot be used across `os.fork()`. Calling `stop()` or `get_containers()` from a child process raises `PodmanError`.
+- **Crash cleanup**: if the Python process terminates abruptly, closing the private lease triggers bounded cleanup of the project's owned containers and private bridge, subject to helper and socket availability and the native retry window.
+
+### Unsupported options and methods
+
+Native Compose never falls back to `docker compose`, `podman compose`, or a Docker compatibility client. The following raise `PodmanUnsupportedError`:
+
+- **Constructor options**: `build=True`, `pull=True`, `keep_volumes=True`, `quiet_pull=True`, `quiet_build=True`, `profiles`, `env_file`, `services`, `docker_command_path`, and `wait=False` (`wait=True` is required).
+- **Compose features**: building or pulling images, merging multiple Compose files, implicit `.override.` files, environment variable interpolation (`$`), volumes or bind mounts, and arbitrary Compose keys.
+- **Methods**: `get_logs()`, `ComposeContainer.get_logs()`, `exec_in_container()`, `get_config()`, `ComposeContainer.get_container_info()` (Docker inspect), `stop(down=False)`, `docker_compose_command()`, and `compose_command_property`.

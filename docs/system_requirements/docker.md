@@ -65,7 +65,7 @@ Trust the socket owner and any proxy. The SDK checks the connected peer's effect
 Native mode supports `DockerContainer` waits, logs, non-interactive exec, file copies, absolute bind paths, named volumes and bridge networks with aliases. The transport buffers responses up to 64 MiB with a 30-second default timeout. Use `docker_client_kw={"timeout": 120}` for longer operations.
 
 - `DockerImage` requires `clean_up=False`, no tag, and a dedicated directory containing only a regular `Dockerfile` or `Containerfile` up to 4 MiB. No recursive project upload or automatic image deletion occurs.
-- `DockerCompose` raises `PodmanUnsupportedError` on construction. Libpod has no Compose orchestration endpoint. Native mode does not load or merge Compose files, resolve environment files or profiles, render config, build or pull services, run up, stop or down, manage project networks or volumes, discover services or containers, resolve service hosts and ports, run service waits, fetch service logs or exec in a service. It never switches to a Compose CLI or a Docker client.
+- `DockerCompose` runs a bounded native Compose subset directly over Libpod when `TESTCONTAINERS_PROVIDER=podman` is set on Linux rootless Podman, without switching to a Compose CLI or a Docker client. It supports one local YAML file (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`, or a single `compose_file_name` basename, with no implicit `.override.` files), locally cached images, `command` (argv list), dynamic `127.0.0.1` TCP `ports`, a per-project private bridge network with DNS aliases, optional attachment to one existing external bridge network verified by identity, and `waiting_for(...)` service wait strategies. It does not support `build`, `pull`, `keep_volumes`, `quiet_pull`, `quiet_build`, `profiles`, `env_file`, `services`, `docker_command_path`, `wait=False`, multiple or merged Compose files, variable interpolation, volumes, `get_logs()`, `exec_in_container()`, `get_config()`, `get_container_info()` (Docker inspect), `stop(down=False)`, or CLI command inspection; all of these raise `PodmanUnsupportedError`. See [Docker Compose: native rootless Podman](../features/docker_compose.md#native-rootless-podman).
 - Reuse labels, arbitrary Docker SDK methods, privileged container creation, device requests and unsupported Docker options raise `PodmanUnsupportedError`. Community modules that rely on these features need the compatibility mode below. Native compatibility across all community modules remains unverified.
 
 ### Docker-compatible Podman
@@ -91,7 +91,7 @@ export DOCKER_HOST="unix:///run/podman/podman.sock"
 #### macOS
 
 ```bash
-export DOCKER_HOST="unix://$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}')"
+export DOCKER_HOST="unix://$(podman machine inspect --format '{% raw %}{{.ConnectionInfo.PodmanSocket.Path}}{% endraw %}')"
 ```
 
 You can also persist this in `~/.testcontainers.properties` as `docker.host=...`, or use a Docker context (`docker context use my-podman`).
