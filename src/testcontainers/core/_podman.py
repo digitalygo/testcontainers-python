@@ -187,19 +187,32 @@ class PodmanClient(_Native):
     def close(self) -> None:
         """Connections close per operation. The cleanup session is process-scoped."""
 
-    def _ensure_image(self, image: str) -> None:
+    def _ensure_image(self, image: str, *, verify_pull: bool = False) -> None:
+        if not self._image_exists(image):
+            self._pull_image(image, _auth(image), verify_pull=verify_pull)
+
+    def _image_exists(self, image: str) -> bool:
         if not re.fullmatch(r"[a-zA-Z0-9_.:\[\]-]+(?:/[a-zA-Z0-9_.:@-]+)*", image):
             raise PodmanUnsupportedError("Expected a local image ID or registry image reference")
-        if self.transport.request("GET", f"/images/{quote(image, safe='')}/exists", statuses=(204, 404)).status == 204:
-            return
+        path = f"/images/{quote(image, safe='')}/exists"
+        return self.transport.request("GET", path, statuses=(204, 404)).status == 204
+
+    def _pull_image(self, image: str, headers: dict[str, str], *, verify_pull: bool) -> None:
         report = self.transport.request(
             "POST",
             "/images/pull",
             query={"reference": image, "quiet": "true", "policy": "missing"},
-            headers=_auth(image),
+            headers=headers,
         ).json()
         if not isinstance(report, dict) or report.get("error") or not report.get("id"):
             raise PodmanError("Podman image pull failed; check the registry reference and credentials")
+        if verify_pull:
+            identity = _id(report["id"])
+            if report.get("error", "") != "" or report.get("images", [identity]) != [identity]:
+                raise PodmanError("Unexpected Podman pull report")
+            cached = self.transport.request("GET", f"/images/{quote(image, safe='')}/json").json()
+            if not isinstance(cached, dict) or cached.get("Id") != identity:
+                raise PodmanError("Cannot verify pulled Podman image")
 
     def create(
         self,

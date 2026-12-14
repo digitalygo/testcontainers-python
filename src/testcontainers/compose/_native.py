@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from typing import Any
-from urllib.parse import quote
 
 from testcontainers.core import _podman as podman
 from testcontainers.core import _podman_lifecycle as life
@@ -31,6 +30,17 @@ def _borrow(client: podman.PodmanClient, name: str) -> str:
     if lookup(identity) != identity:
         raise PodmanError("External network identity changed")
     return identity
+
+
+def _images(client: podman.PodmanClient, services: tuple[Service, ...], pull: bool) -> None:
+    images = dict.fromkeys(s.image for s in services)
+    missing = [image for image in images if not client._image_exists(image)]
+    if missing and not pull:
+        raise PodmanError("Native Compose requires locally cached images")
+    # Validate all local credentials before the first pull can change the cache.
+    pending = [(image, podman._auth(image)) for image in missing]
+    for image, headers in pending:
+        client._pull_image(image, headers, verify_pull=True)
 
 
 class _LoopbackPort(PublishedPortModel):
@@ -68,13 +78,11 @@ class Project:
         client = podman.PodmanClient()
         transport = client.transport
         external = _borrow(client, spec.external) if spec.external else None
-        for image in dict.fromkeys(s.image for s in spec.services):
-            path = f"/images/{quote(image, safe='')}/exists"
-            if transport.request("GET", path, statuses=(204, 404)).status != 204:
-                raise PodmanError("Native Compose requires locally cached images")
+        _images(client, spec.services, compose.pull)
         self.session = life.project_session(transport)
         default = self.session.create("network", None, {"driver": "bridge", "dns_enabled": True})
         network_id = _network(default, default["name"], dns=True)
+        volumes = {key: self.session.create("volume", None, {})["Name"] for key in spec.volumes}
         for service in spec.services:
             networks = {default["name"]: {"aliases": [service.name]}}
             expected = {default["name"]: network_id}
@@ -86,6 +94,9 @@ class Project:
             payload: dict[str, Any] = {
                 "image": service.image,
                 "image_volume_mode": "ignore",
+                "volumes": [
+                    {"Name": volumes[m.source], "Dest": m.destination, "Options": [m.mode]} for m in service.mounts
+                ],
                 "netns": {"nsmode": "bridge"},
                 "networks": networks,
                 "portmappings": podman._ports({str(p): None for p in service.ports}),

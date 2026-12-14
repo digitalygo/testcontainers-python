@@ -25,18 +25,27 @@ _IMAGE = re.compile(
 
 
 @dataclass(frozen=True)
+class Mount:
+    source: str
+    destination: str
+    mode: str
+
+
+@dataclass(frozen=True)
 class Service:
     name: str
     image: str
     command: list[str] | None
     ports: tuple[int, ...]
     external: bool
+    mounts: tuple[Mount, ...]
 
 
 @dataclass(frozen=True)
 class Spec:
     services: tuple[Service, ...]
     external: str | None
+    volumes: tuple[str, ...]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -100,8 +109,8 @@ def _document(compose: DockerCompose) -> dict[str, Any]:
         doc = _decode(yaml.compose(text, Loader=yaml.SafeLoader))
     except (OSError, ValueError, OverflowError, RecursionError, yaml.YAMLError) as exc:
         raise PodmanUnsupportedError("Native Compose: invalid local YAML file") from exc
-    if not isinstance(doc, dict) or doc.keys() - {"services", "networks"}:
-        raise PodmanUnsupportedError("Native Compose: expected services and optional networks only")
+    if not isinstance(doc, dict) or doc.keys() - {"services", "networks", "volumes"}:
+        raise PodmanUnsupportedError("Native Compose: expected services and optional networks or volumes")
     return doc
 
 
@@ -114,13 +123,40 @@ def _port(value: Any) -> int:
     return value
 
 
-def _service(name: str, data: Any, network: str | None) -> Service:
+def _mounts(entries: Any, volumes: tuple[str, ...]) -> tuple[Mount, ...]:
+    _require(isinstance(entries, list) and 0 < len(entries) <= len(volumes), "expected declared volume mounts")
+    mounts: list[Mount] = []
+    for value in entries:
+        _require(isinstance(value, str), "expected short volume syntax")
+        source, _, target = value.partition(":")
+        destination, separator, mode = target.partition(":")
+        _require(source in volumes and (not separator or mode in ("ro", "rw")), "invalid volume source or mode")
+        _require(
+            len(destination) < 4096 and bool(re.fullmatch(r"(?:/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254})+", destination)),
+            "expected canonical absolute mount destination",
+        )
+        for previous in mounts:
+            _require(previous.source != source, "duplicate volume source")
+            _require(
+                not (destination + "/").startswith(previous.destination + "/")
+                and not (previous.destination + "/").startswith(destination + "/"),
+                "overlapping volume destinations",
+            )
+        mounts.append(Mount(source, destination, mode or "rw"))
+    return tuple(mounts)
+
+
+def _service(name: str, data: Any, network: str | None, volumes: tuple[str, ...]) -> Service:
     _require(bool(re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", name)), "expected DNS service name")
     _require(
-        isinstance(data, dict) and not data.keys() - {"image", "ports", "command", "networks"}, "unsupported service"
+        isinstance(data, dict) and not data.keys() - {"image", "ports", "command", "networks", "volumes"},
+        "unsupported service",
     )
     image = data.get("image")
     _require(isinstance(image, str) and len(image) <= 255 and bool(_IMAGE.fullmatch(image)), "expected image reference")
+    registry, slash, _ = image.partition("/")
+    if slash and ":" in registry:
+        _require(int(registry.split(":")[1]) <= 65535, "invalid registry port")
     command = data.get("command")
     if command is not None:
         _require(
@@ -134,12 +170,14 @@ def _service(name: str, data: Any, network: str | None) -> Service:
     networks = data.get("networks", ["default"])
     external = network is not None and networks == ["default", network]
     _require(networks == ["default"] or external, "expected default then optional external network")
-    return Service(name, image, command, targets, external)
+    mounts = _mounts(data["volumes"], volumes) if "volumes" in data else ()
+    return Service(name, image, command, targets, external, mounts)
 
 
 def parse(compose: DockerCompose) -> Spec:
     _require(sys.platform == "linux", "native rootless Podman requires Linux")
-    for key in ("pull", "build", "keep_volumes", "quiet_pull", "quiet_build"):
+    _require(type(compose.pull) is bool, "expected boolean pull")
+    for key in ("build", "keep_volumes", "quiet_pull", "quiet_build"):
         _require(getattr(compose, key) is False, f"unsupported {key}")
     for key in ("profiles", "env_file", "services", "docker_command_path"):
         _require(getattr(compose, key) is None, f"unsupported {key}")
@@ -162,7 +200,16 @@ def parse(compose: DockerCompose) -> Spec:
         )
     services: Any = doc.get("services")
     _require(isinstance(services, dict) and bool(services), "expected nonempty services")
-    result = tuple(_service(name, value, network) for name, value in services.items())
+    declarations = doc.get("volumes", {})
+    _require(
+        isinstance(declarations, dict) and ("volumes" not in doc or 0 < len(declarations) <= 32), "invalid volumes"
+    )
+    for name, config in declarations.items():
+        _require(name != "default" and bool(re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", name)), "invalid volume key")
+        _require(config == {}, "expected empty managed volume declaration")
+    volumes = tuple(declarations)
+    result = tuple(_service(name, value, network, volumes) for name, value in services.items())
+    _require({mount.source for service in result for mount in service.mounts} == declarations.keys(), "unused volume")
     _require(network is None or any(s.external for s in result), "unused external network")
     waits: Any = compose._wait_strategies
     if waits is not None:
@@ -172,4 +219,4 @@ def parse(compose: DockerCompose) -> Spec:
             and all(callable(getattr(w, "wait_until_ready", None)) for w in waits.values()),
             "invalid service wait",
         )
-    return Spec(result, external)
+    return Spec(result, external, volumes)

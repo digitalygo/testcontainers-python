@@ -146,6 +146,7 @@ class _Mount:
     dest: str
     external: bool
     fingerprint: dict[str, Any]
+    writable: bool | None = None
 
 
 @dataclass
@@ -395,8 +396,9 @@ def _network_conflict(api: PodmanTransport, item: _Intent, error: Any) -> None:
 
 
 class _Ledger:
-    def __init__(self, api: PodmanTransport):
+    def __init__(self, api: PodmanTransport, *, project: bool = False):
         self.api = api
+        self.project = project
         self.session = secrets.token_hex(24)
         self.intents: list[_Intent] = []
         self.armed = False
@@ -419,26 +421,41 @@ class _Ledger:
         if not _valid_name(name):
             raise PodmanError("Invalid managed Podman container name")
         if not payload.get("volumes"):
-            return self._create(kind, name, payload)
+            return self._create(kind, name, payload, [] if self.project else None)
         with _volume_lock(time.monotonic() + self.api.timeout):
-            expected = []
+            if self.project:
+                expected = [self._project_mount(mount) for mount in payload["volumes"]]
+                return self._create(kind, name, payload, expected)
             volumes = [dict(mount) for mount in payload["volumes"]]
-            for volume in volumes:
-                dest = volume.get("Dest")
-                if not isinstance(dest, str):
-                    raise PodmanError("Invalid managed Podman volume mount")
-                external = "Name" in volume
-                if not external:
-                    data = self._allocate("volume", {})
-                    source = volume["Name"] = data["Name"]
-                    fingerprint = _volume_identity(data, source)
-                else:
-                    source = volume["Name"]
-                    if not _valid_name(source):
-                        raise PodmanError("Invalid managed Podman volume mount")
-                    fingerprint = self._explicit_volume_identity(source)
-                expected.append(_Mount(source, dest, external, fingerprint))
+            expected = [self._standalone_mount(volume) for volume in volumes]
             return self._create(kind, name, dict(payload, volumes=volumes), expected)
+
+    def _standalone_mount(self, volume: dict[str, Any]) -> _Mount:
+        dest = volume.get("Dest")
+        if not isinstance(dest, str):
+            raise PodmanError("Invalid managed Podman volume mount")
+        if "Name" not in volume:
+            data = self._allocate("volume", {})
+            source = volume["Name"] = data["Name"]
+            return _Mount(source, dest, False, _volume_identity(data, source))
+        source = volume["Name"]
+        if not _valid_name(source):
+            raise PodmanError("Invalid managed Podman volume mount")
+        return _Mount(source, dest, True, self._explicit_volume_identity(source))
+
+    def _project_mount(self, mount: dict[str, Any]) -> _Mount:
+        # Libpod creates missing names implicitly. Never use the standalone
+        # create-on-miss path or accept a fresh identity for a project volume.
+        source, dest, options = mount.get("Name"), mount.get("Dest"), mount.get("Options")
+        if not _valid_name(source) or not isinstance(dest, str) or options not in (["rw"], ["ro"]):
+            raise PodmanError("Invalid Compose mount")
+        for item in self.intents:
+            if item.kind == "volume" and item.name == source and item.verified:
+                current = item.inspect(self.api)
+                if current is not None and item.matches(current) and current["Driver"] == "local":
+                    return _Mount(source, dest, False, item.fingerprint, options == ["rw"])
+                break
+        raise PodmanError("Cannot verify project volume ownership")
 
     def _explicit_volume_identity(self, name: str) -> dict[str, Any]:
         # Create-on-mount is not an ownership transfer, even on a lost reply.
@@ -539,11 +556,17 @@ class _Ledger:
         current = item.inspect(self.api)
         if current is None or not item.matches(current):
             raise PodmanError(f"Cannot verify ownership of created Podman {kind}")
-        if expected:
+        if expected is not None:
             self._verify_mounts(current, expected)
         return result if kind == "container" else current
 
     def _verify_mounts(self, current: dict[str, Any], expected: list[_Mount]) -> None:
+        mounts = current.get("Mounts")
+        if self.project:
+            if "Mounts" not in current or (mounts is not None and not isinstance(mounts, list)):
+                raise PodmanError("Invalid Compose mount list")
+            if len(mounts or []) != len(expected):
+                raise PodmanError("Unexpected Compose mount list")
         for entry in expected:
             source, dest = entry.source, entry.dest
             if not any(
@@ -551,7 +574,16 @@ class _Ledger:
                 and mount.get("Type") == "volume"
                 and mount.get("Name") == source
                 and mount.get("Destination") == dest
-                for mount in current.get("Mounts") or []
+                and (
+                    entry.writable is None
+                    or (
+                        mount.get("RW") is entry.writable
+                        and mount.get("Driver") == entry.fingerprint["Driver"]
+                        and mount.get("Source") == entry.fingerprint["Mountpoint"]
+                        and mount.get("SubPath", "") == ""
+                    )
+                )
+                for mount in mounts or []
             ):
                 raise PodmanError("Cannot verify Podman container volume mount")
             volume = _Intent("volume", source, self.session).inspect(self.api)
@@ -645,7 +677,8 @@ def _receive(channel: socket.socket) -> dict[str, Any]:
 
 def _serve() -> None:
     with socket.socket(fileno=int(sys.argv[1])) as channel, socket.socket(fileno=int(sys.argv[4])) as lease:
-        ledger = _Ledger(PodmanTransport(sys.argv[2], timeout=float(sys.argv[3])))
+        project = sys.argv[5] == "project"
+        ledger = _Ledger(PodmanTransport(sys.argv[2], timeout=float(sys.argv[3])), project=project)
         try:
             ledger.ready()
             channel.sendall(_frame({"ready": True}))
@@ -667,7 +700,6 @@ def _serve() -> None:
             channel.close()
             while lease.recv(1):
                 pass
-            project = sys.argv[5] == "project"
             if not ledger.cleanup(project=project) and project:
                 raise SystemExit(1)
 

@@ -147,7 +147,6 @@ def test_local_files(tmp_path: Path) -> None:
     "option",
     [
         "build",
-        "pull",
         "quiet_pull",
         "quiet_build",
         "keep_volumes",
@@ -164,6 +163,13 @@ def test_options(tmp_path: Path, option: str) -> None:
     setattr(compose, option, option != "wait")
     with pytest.raises(PodmanUnsupportedError):
         compose.start()
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true"])
+def test_pull_requires_boolean(tmp_path: Path, value: Any) -> None:
+    (tmp_path / "compose.yml").write_text(SPEC)
+    with pytest.raises(PodmanUnsupportedError):
+        DockerCompose(tmp_path, pull=value).start()
 
 
 def test_unsupported(tmp_path: Path) -> None:
@@ -248,7 +254,7 @@ class Daemon:
         self.external = {"name": "existing", "id": "e" * 64, "driver": "bridge"}
         self.objects["existing"] = self.objects["e" * 64] = self.external
         self.objects["sibling"] = {"Id": "f" * 64}
-        self.ledger = life._Ledger(self)  # type: ignore[arg-type]
+        self.ledger = life._Ledger(self, project=True)  # type: ignore[arg-type]
         self.ledger.ready()
 
     def verify(self) -> None:
@@ -291,6 +297,7 @@ class Daemon:
                 "Id": uid,
                 "Name": body["name"],
                 "Config": {"Labels": body["labels"]},
+                "Mounts": None,
                 "NetworkSettings": {"Networks": networks, "Ports": ports},
                 "State": {"Status": "running"},
             }
@@ -344,7 +351,29 @@ def test_refuse_unverified_external(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     (tmp_path / "compose.yml").write_text(SPEC)
     with pytest.raises(PodmanError, match="network"):
         DockerCompose(tmp_path).start()
+    with pytest.raises(PodmanError, match="network"):
+        DockerCompose(tmp_path, pull=True).start()
     assert not daemon.events
+
+
+def test_reject_implicit_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    daemon = Daemon("stop", None, "owned")
+    monkeypatch.setattr(_podman, "PodmanTransport", lambda **kw: daemon)
+    monkeypatch.setattr(life, "project_session", lambda transport: daemon)
+    (tmp_path / "compose.yml").write_text(SPEC)
+    create = daemon._create
+
+    def implicit(kind: str, body: dict[str, Any]) -> Any:
+        obj = create(kind, body)
+        if kind == "containers":
+            obj["Mounts"] = [{"Type": "volume", "Name": "unexpected"}]
+        return obj
+
+    monkeypatch.setattr(daemon, "_create", implicit)
+    with pytest.raises(PodmanError, match="mount list"):
+        DockerCompose(tmp_path).start()
+    assert daemon.events == ["network"]
+    assert daemon.deleted == ["web", "network"]
 
 
 @pytest.mark.parametrize("fault", ["dns", "changed", "attachment", "exited", "wildcard", "port"])

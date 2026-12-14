@@ -182,13 +182,15 @@ Native Compose reads exactly one local YAML file from `context` (which must be a
 
 - **Single file selection**: omit `compose_file_name` to auto-detect the single matching file among `compose.yaml`, `compose.yml`, `docker-compose.yaml`, and `docker-compose.yml` (directories with more than one match or any `.override.` file are rejected), or pass `compose_file_name` as a single local YAML basename (`*.yml` or `*.yaml`, regular file up to 256 KiB, UTF-8, no symlinks).
 - **Closed YAML subset**: YAML anchors, aliases, tags, directives, duplicate mapping keys, NUL bytes, and `$` variable interpolation are rejected.
-- **Top-level keys**: only `services` (required, non-empty) and optional `networks` (at most one external network definition) are allowed.
+- **Top-level keys**: only `services` (required, non-empty), optional `networks` (at most one external network definition), and optional `volumes` (1 to 32 managed volume declarations) are allowed.
 - **Service keys**: service names must be lowercase DNS labels (`[a-z][a-z0-9-]*`). Each service supports only:
-  - `image` (required): image reference up to 255 characters. Every referenced image must already exist in the local Podman image cache.
+  - `image` (required): image reference up to 255 characters (with registry port `<= 65535` if specified). With `pull=False` (the default), every referenced image must already exist in the local Podman image cache; with `pull=True`, missing images are pulled over Libpod after preflight validation.
   - `command` (optional): non-empty list of non-empty strings (argv form).
   - `ports` (optional): list of unique container TCP ports (`1` to `65535`, or strings such as `"127.0.0.1::80/tcp"`). Every port is published on a dynamically allocated `127.0.0.1` loopback TCP port.
   - `networks` (optional): defaults to `["default"]`, or `["default", "<external_key>"]` when attaching to the declared external network.
+  - `volumes` (optional): list of short-syntax strings `<source>:<destination>[:rw|ro]`, where `<source>` is a declared top-level volume key, `<destination>` is a canonical absolute path, and the optional mode defaults to `rw`. Duplicate `<source>` entries and overlapping `<destination>` paths within the same service are rejected.
 - **External network**: an optional top-level `networks` mapping with one key (not `default`) containing `external: true` and `name: <existing-bridge-name>`. At least one service must attach to it.
+- **Managed project volumes**: an optional top-level `volumes` mapping with 1 to 32 keys (not `default`, matching `[a-z][a-z0-9_-]{0,62}`), each mapped to an empty configuration (`{}`), for example `volumes: {data: {}}`. Every declared volume must be mounted by at least one service. External or caller-specified volumes and bind mounts are rejected.
 
 ### Networking and port resolution
 
@@ -196,15 +198,23 @@ Native Compose reads exactly one local YAML file from `context` (which must be a
 - **Dynamic loopback TCP ports**: published ports always bind to `127.0.0.1` on an ephemeral host port. Use `get_service_host()`, `get_service_port()`, `get_service_host_and_port()`, or `container.get_exposed_port()` to read the mapped address and port.
 - **Borrowed external bridge**: when an external network is declared, native Compose verifies that the existing network uses `driver == "bridge"`, records its network ID, and re-verifies that the name still resolves to the same ID before attaching any service. The borrowed network is never created or deleted by Testcontainers.
 
+### Images and managed volumes
+
+- **Image pulling (`pull`)**: `pull=False` (default) is cache-only and fails before creating project resources if any referenced image is missing locally. `pull=True` checks the local cache first and pulls only missing images over the Libpod socket after all preflight checks (YAML validation, options, external network verification, and local registry auth overrides for every missing image) succeed, without invoking a CLI. Pulled images stay in the local Podman cache, including when a subsequent image pull or later startup step fails or after teardown. Registry authentication uses the same semantics as `DockerContainer`: the Podman service's registry credentials by default, or `REGISTRY_AUTH_FILE` for a fully qualified image with an inline `auths` entry. Application or `env_file` secrets are never forwarded.
+- **Project-private managed volumes**: each declared top-level volume allocates one private `local` volume with an SDK-generated ULID name (`tc-<ULID>`) for that project. Multiple services in the same project can mount the same declared volume key to share data within the project. Image `VOLUME` declarations are ignored and do not create implicit anonymous volumes.
+- **Rejected volume and build paths**: existing external or caller-specified named volumes are intentionally rejected because Podman's container create API implicitly auto-creates missing named volumes on mount, which can violate borrow-only semantics. Image builds (`build=True`, `quiet_build=True`, or service `build` keys) remain unsupported because the existing `DockerImage` primitive cannot verify ownership/private output and a Compose build context.
+
 ### Minimal two-service example
 
-Pull the required images into the local Podman cache before running the test:
+With `pull=False` (default), pull the required images into the local Podman cache before running the test:
 
 ```bash
 podman pull docker.io/library/nginx:alpine docker.io/library/alpine:3.23
 ```
 
-Create a `compose.yaml` file in your test directory:
+Or pass `pull=True` to `DockerCompose` to pull missing images over Libpod automatically after preflight checks.
+
+Create a `compose.yaml` file in your test directory with a shared managed volume:
 
 ```yaml
 services:
@@ -212,11 +222,18 @@ services:
     image: docker.io/library/nginx:alpine
     ports:
       - "127.0.0.1::80/tcp"
+    volumes:
+      - data:/data:ro
   peer:
     image: docker.io/library/alpine:3.23
     command:
-      - sleep
-      - "120"
+      - sh
+      - -c
+      - "printf 'ok' > /data/value && sleep 120"
+    volumes:
+      - data:/data
+volumes:
+  data: {}
 ```
 
 Run `DockerCompose` with `TESTCONTAINERS_PROVIDER=podman` and a wait strategy for the mapped port:
@@ -228,7 +245,7 @@ from urllib.request import urlopen
 from testcontainers.compose import DockerCompose
 from testcontainers.core.wait_strategies import HttpWaitStrategy
 
-compose = DockerCompose(Path("path/to/compose/directory")).waiting_for(
+compose = DockerCompose(Path("path/to/compose/directory"), pull=True).waiting_for(
     {"web": HttpWaitStrategy(80).with_startup_timeout(10)}
 )
 
@@ -241,15 +258,15 @@ with compose:
 ### Lifecycle, cancellation, and crash boundaries
 
 - **Private project lease**: each `DockerCompose` instance owns one private project session and EOF lease, separate from the default process session.
-- **Startup rollback**: if `start()` fails or is interrupted (including `KeyboardInterrupt` during container startup or `waiting_for(...)`), `start()` rolls back by calling `stop()` to remove the project's containers and private bridge.
-- **Teardown**: `stop()` (or exiting the `with` block) removes all containers and the private bridge created for the project, leaving any borrowed external bridge untouched.
+- **Startup rollback**: if `start()` fails or is interrupted (including `KeyboardInterrupt` during container startup or `waiting_for(...)`), `start()` rolls back by calling `stop()` to remove the project's containers, private bridge, and private managed volumes. Any images pulled into the local cache are retained.
+- **Teardown and no retention**: `stop()` (or exiting the `with` block) removes all containers, the private bridge, and all private managed volumes created for the project, leaving any borrowed external bridge untouched. Volume retention (`keep_volumes=True`) is unsupported.
 - **Process ownership**: a native Compose project cannot be used across `os.fork()`. Calling `stop()` or `get_containers()` from a child process raises `PodmanError`.
-- **Crash cleanup**: if the Python process terminates abruptly, closing the private lease triggers bounded cleanup of the project's owned containers and private bridge, subject to helper and socket availability and the native retry window.
+- **Crash cleanup**: if the Python process terminates abruptly, closing the private lease triggers bounded cleanup of the project's owned containers, private bridge, and private managed volumes when possible, subject to helper and socket availability and the native retry window.
 
 ### Unsupported options and methods
 
 Native Compose never falls back to `docker compose`, `podman compose`, or a Docker compatibility client. The following raise `PodmanUnsupportedError`:
 
-- **Constructor options**: `build=True`, `pull=True`, `keep_volumes=True`, `quiet_pull=True`, `quiet_build=True`, `profiles`, `env_file`, `services`, `docker_command_path`, and `wait=False` (`wait=True` is required).
-- **Compose features**: building or pulling images, merging multiple Compose files, implicit `.override.` files, environment variable interpolation (`$`), volumes or bind mounts, and arbitrary Compose keys.
+- **Constructor options**: `build=True`, `keep_volumes=True`, `quiet_pull=True`, `quiet_build=True`, `profiles`, `env_file`, `services`, `docker_command_path`, and `wait=False` (`wait=True` is required).
+- **Compose features**: building images (`build`), merging multiple Compose files, implicit `.override.` files, environment variable interpolation (`$`), external or caller-specified volumes, bind mounts, non-empty volume configurations, and arbitrary Compose keys.
 - **Methods**: `get_logs()`, `ComposeContainer.get_logs()`, `exec_in_container()`, `get_config()`, `ComposeContainer.get_container_info()` (Docker inspect), `stop(down=False)`, `docker_compose_command()`, and `compose_command_property`.
