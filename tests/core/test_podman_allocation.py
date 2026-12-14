@@ -82,6 +82,7 @@ VOLUME_TRACES = {
     "replaced": ("owned", ("replacement",)),
 }
 VOLUME_FIELDS = ("Driver", "Mountpoint", "CreatedAt")
+ONE_SIDED_IDS: tuple[object, ...] = ([], {}, None, False, 0, "", [1], "opaque")
 PARTIAL_VOLUMES = tuple(
     ((*missing, "Name") if missing_name else missing, event, changed)
     for count in range(len(VOLUME_FIELDS) + 1)
@@ -711,6 +712,58 @@ def test_uncertain_reply_with_occupant(kind: str, fault: str, monkeypatch: pytes
     api.ledger.cleanup()
     assert list(api.objects) == [NAMES[0]]
     assert not api.deleted
+
+
+@pytest.mark.parametrize("alias", ["Id", "ID"])
+@pytest.mark.parametrize(
+    "posted,inspected,event",
+    [
+        (..., ..., "conflict"),
+        ("opaque", "opaque", "conflict"),
+        (..., ..., "success"),
+        ("opaque", "opaque", "success"),
+        ("opaque", "different", "mismatch"),
+        *((a, b, "mismatch") for value in ONE_SIDED_IDS for a, b in ((value, ...), (..., value))),
+        ([], [], "mismatch"),
+        ([1], [1], "mismatch"),
+    ],
+)
+def test_volume_collision_identity(
+    alias: str, posted: object, inspected: object, event: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts: list[str] = []
+
+    class Volume(AllocationDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            reply = super().request(method, path, **kwargs)
+            if method == "POST":
+                posts.append(kwargs["json_body"]["Name"])
+            if method == "POST" and len(posts) == 1:
+                current = self.objects[NAMES[0]]
+                result = current.copy()
+                if posted is not ...:
+                    result[alias] = posted
+                if inspected is not ...:
+                    current[alias] = inspected
+                return Reply(result, 201)
+            return reply
+
+    # Only complete, matching foreign facts turn a 201 into a retry.
+    tried, pending, deleted = model((event, "success"))
+    api = Volume("volume", ("success" if event == "success" else "conflict", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES).__next__)
+    monkeypatch.setattr(time, "monotonic", iter(range(500)).__next__)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if event == "mismatch":
+        with pytest.raises(PodmanError):
+            api.ledger.create("volume", None, {})
+    else:
+        assert api.ledger.create("volume", None, {}) == api.objects[tried[-1]]
+    assert posts == tried
+    assert [item.name for item in api.ledger.intents] == pending
+    api.ledger.cleanup()
+    assert api.deleted == deleted
+    assert set(api.objects) == set(tried) - set(deleted)
 
 
 @pytest.mark.parametrize("kind,events", tuple(product(("network", "volume"), product(EVENTS, repeat=2))))

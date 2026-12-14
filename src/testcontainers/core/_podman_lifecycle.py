@@ -119,6 +119,14 @@ def _volume_facts(data: dict[str, Any]) -> dict[str, Any]:
     return {k: data[k] for k in (*_VOLUME_REQUIRED, *_VOLUME_OPTIONAL) if isinstance(data.get(k), str) and data[k]}
 
 
+def _complete_volume_facts(data: dict[str, Any]) -> dict[str, Any]:
+    facts = _volume_facts(data)
+    required = set(_VOLUME_REQUIRED).union(data.keys() & _VOLUME_OPTIONAL)
+    if not required.issubset(facts):
+        raise PodmanError("Incomplete Libpod volume identity")
+    return facts
+
+
 @dataclass
 class _Intent:
     kind: str
@@ -154,8 +162,8 @@ class _Intent:
             raise PodmanError("Invalid Libpod inspect labels")
         if self.kind == "volume":
             # Missing known IDs and explicitly malformed IDs are inconclusive too.
-            required = set(_VOLUME_REQUIRED).union(self.fingerprint, data.keys() & _VOLUME_OPTIONAL) - {"Labels"}
-            if not required.issubset(_volume_facts(data)):
+            facts = _complete_volume_facts(data)
+            if not (self.fingerprint.keys() - {"Labels"}).issubset(facts):
                 raise PodmanError("Incomplete Libpod volume inspect")
 
     def _matches_create(self, data: dict[str, Any], name: object, identity: Any, labels: dict[str, Any]) -> bool:
@@ -498,8 +506,8 @@ class _Ledger:
                     and "Labels" in current
                     and result["Labels"] == current["Labels"]
                     and _foreign(result["Labels"], item)
-                    and all(isinstance(result.get(k), str) and result[k] for k in ("Mountpoint", "Driver"))
-                    and _volume_identity(result, name) == _volume_identity(current, name)
+                    and result.get("Name") == current.get("Name") == name
+                    and _complete_volume_facts(result) == _complete_volume_facts(current)
                 ):
                     raise _Collision("Podman volume name already exists")
                 raise PodmanError("Cannot verify Podman volume create response")
