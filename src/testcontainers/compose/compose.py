@@ -14,6 +14,8 @@ from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
 
 from typing_extensions import Self
 
+from testcontainers.core import _podman
+from testcontainers.core._podman_transport import PodmanUnsupportedError
 from testcontainers.core.docker_client import DockerClient, get_docker_host_hostname, is_podman
 from testcontainers.core.exceptions import ContainerIsNotRunning, NoSuchPortExposed
 from testcontainers.core.inspect import ContainerInspectInfo, _ignore_properties
@@ -264,6 +266,8 @@ class DockerCompose:
     _docker_client: Optional[DockerClient] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if _podman.selected():
+            raise PodmanUnsupportedError("Compose is not supported by native Podman")
         if isinstance(self.compose_file_name, str):
             self.compose_file_name = [self.compose_file_name]
         if isinstance(self.env_file, str):
@@ -503,6 +507,8 @@ class DockerCompose:
         cmd: Union[str, list[str]],
         context: Optional[str] = None,
     ) -> CompletedProcess[bytes]:
+        if _podman.selected():
+            raise PodmanUnsupportedError("Compose is not supported by native Podman")
         context = context or str(self.context)
         try:
             return subprocess_run(

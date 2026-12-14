@@ -1,0 +1,565 @@
+"""One host helper per process and Libpod socket, with a private EOF lease.
+
+Only the helper posts managed creates. Its serial loop cannot observe EOF
+between sending a create and journaling its outcome. Even a lost response
+leaves a name and a fresh token for bounded reconciliation. No recovery from
+helper death or daemon work delayed beyond the bounded reconciliation window.
+Cooperating helpers serialize volume mutations under one effective UID in a
+shared private runtime directory. Trust the socket owner not to race out-of-band mutations:
+Libpod has no compare-and-delete for named volumes or networks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import secrets
+import select
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, TypeGuard
+
+from testcontainers.core._podman_transport import PodmanError, PodmanTransport
+
+_Kind = Literal["container", "network", "volume"]
+_ORDER = ("container", "network", "volume")
+_SESSION = "org.testcontainers.podman.session"
+_TOKEN = "org.testcontainers.podman.resource"
+_MAX_FRAME = 64 * 1024 * 1024
+
+
+def _runtime_directory(stack: ExitStack, path: Path, uid: int) -> int:
+    if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+        raise PodmanError("Invalid Podman runtime directory")
+    parent = None
+    for part in path.parts:
+        fd = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if info.st_uid not in (0, uid) or info.st_mode & 0o022:
+            raise PodmanError("Unsafe Podman runtime directory path")
+        parent = fd
+    if info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o700:
+        raise PodmanError("Podman runtime directory must be private")
+    return fd
+
+
+@contextmanager
+def _volume_lock(deadline: float) -> Iterator[None]:
+    import fcntl
+
+    # Socket aliases can reach the same daemon. Never unlink the inode:
+    # another helper may already be waiting on its own open descriptor.
+    uid = os.geteuid()
+    with ExitStack() as stack:
+        try:
+            try:
+                directory = _runtime_directory(stack, Path(f"/run/user/{uid}"), uid)
+            except FileNotFoundError:
+                directory = _runtime_directory(stack, Path(os.getenv("XDG_RUNTIME_DIR", "")), uid)
+            fd = os.open(
+                "testcontainers.libpod.volumes.lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY,
+                0o600,
+                dir_fd=directory,
+            )
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != uid or info.st_nlink != 1 or info.st_size:
+                raise PodmanError("Unsafe Podman volume lock file")
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(min(remaining, 0.025))
+            else:
+                raise PodmanError("Timed out waiting for Podman volume coordination")
+        except OSError as exc:
+            raise PodmanError("Cannot coordinate Podman volume operations") from exc
+        yield
+
+
+def _volume_identity(data: dict[str, Any], name: str) -> dict[str, Any]:
+    if data.get("Name") != name or not isinstance(data.get("CreatedAt"), str) or not data["CreatedAt"]:
+        raise PodmanError("Cannot verify Podman volume identity")
+    return {k: data[k] for k in ("CreatedAt", "Driver", "Mountpoint", "Id", "ID", "Labels") if data.get(k)}
+
+
+@dataclass
+class _Intent:
+    kind: str
+    name: str
+    session: str
+    token: str = field(default_factory=lambda: secrets.token_hex(24))
+    identity: str = ""
+    fingerprint: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def path(self) -> str:
+        return f"/{self.kind}s/{self.identity or self.name}"
+
+    def inspect(self, api: PodmanTransport, timeout: float | None = None) -> dict[str, Any] | None:
+        response = api.request("GET", self.path + "/json", statuses=(200, 404), timeout=timeout)
+        if response.status == 404:
+            return None
+        data = response.json()
+        if not isinstance(data, dict):
+            raise PodmanError("Invalid Libpod inspect response")
+        return data
+
+    def matches(self, data: dict[str, Any]) -> bool:
+        if self.kind == "container":
+            config = data.get("Config")
+            labels = config.get("Labels") if isinstance(config, dict) else None
+            name, identity = data.get("Name"), data.get("Id")
+        elif self.kind == "network":
+            labels, name, identity = data.get("labels"), data.get("name"), data.get("id")
+        else:
+            labels, name, identity = data.get("Labels"), data.get("Name"), data.get("Name")
+        if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
+            return False
+        if name != self.name or not isinstance(identity, str) or (self.identity and identity != self.identity):
+            return False
+        if self.kind == "volume":
+            fingerprint = _volume_identity(data, self.name)
+            if self.fingerprint and fingerprint != self.fingerprint:
+                return False
+            self.fingerprint = fingerprint
+        elif not _valid_id(identity):
+            return False
+        self.identity = identity
+        return True
+
+    def reconcile(self, api: PodmanTransport, deadline: float, *, deleting: bool = False) -> None:
+        # A lost response need not mean the daemon stopped. Keep coordination
+        # through a bounded visibility check, and retain the intent for retries.
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                current = self.inspect(api, remaining)
+                if deleting and current is None:
+                    return
+                if not deleting and current is not None:
+                    self.matches(current)
+                    return
+            except PodmanError:
+                pass
+            time.sleep(0.05)
+
+    def remove(self, api: PodmanTransport, deadline: float) -> bool:
+        def remaining() -> float:
+            return max(0.001, min(3.0, deadline - time.monotonic()))
+
+        lookup = self.path
+        data = self.inspect(api, remaining())
+        if data is None:
+            # Missing confirmed objects are gone. A timed-out POST may still commit.
+            return bool(self.identity)
+        if not self.matches(data):
+            return True
+        # A lost POST was looked up by name. Verify the actual delete target
+        # by full ID too, since Libpod accepts names and ID prefixes alike.
+        if self.path != lookup:
+            exact = self.inspect(api, remaining())
+            if exact is None or not self.matches(exact):
+                return True
+        target = self.path
+        if self.kind == "network":
+            # Podman 5.4.2 ABI NetworkRm compares the argument to network
+            # *names* for its in-use guard. Verify both lookups before DELETE.
+            target = f"/networks/{self.name}"
+            named = api.request("GET", target + "/json", timeout=remaining()).json()
+            if not isinstance(named, dict) or not self.matches(named):
+                return True
+        try:
+            result = api.request(
+                "DELETE",
+                target,
+                query={"force": "true", "timeout": 1} if self.kind == "container" else None,
+                statuses=(200, 204, 404),
+                timeout=remaining(),
+            )
+        except PodmanError as exc:
+            if self.kind == "volume" and exc.status is None:
+                self.reconcile(api, min(deadline, time.monotonic() + 3), deleting=True)
+            raise
+        # Network and container remove can return HTTP 200 with embedded errors.
+        return result.status in (204, 404) or self.inspect(api, remaining()) is None
+
+    def _attached(self, data: Any, cid: str, labels: dict[str, Any]) -> bool:
+        if not isinstance(data, dict) or data.get("Id") != cid:
+            return False
+        config = data.get("Config")
+        if not isinstance(config, dict) or config.get("Labels") != labels:
+            return False
+        if self.kind == "volume":
+            mounts = data.get("Mounts")
+            return isinstance(mounts, list) and any(
+                isinstance(m, dict) and m.get("Type") == "volume" and m.get("Name") == self.name for m in mounts
+            )
+        settings = data.get("NetworkSettings")
+        networks = settings.get("Networks") if isinstance(settings, dict) else None
+        network = networks.get(self.name) if isinstance(networks, dict) else None
+        return isinstance(network, dict) and network.get("NetworkID") == self.identity
+
+    def shared(self, api: PodmanTransport) -> bool:
+        current = self.inspect(api, 3)
+        if current is None or not self.matches(current):
+            return False
+        query = {"all": "true", "filters": json.dumps({self.kind: [self.name], "label": [_SESSION]})}
+        rows = api.request("GET", "/containers/json", query=query, timeout=3).json()
+        if not isinstance(rows, list):
+            raise PodmanError("Invalid Libpod container list")
+        # List results are hints, not authority to adopt or delete a container.
+        deadline = time.monotonic() + 3
+        for row in rows:
+            if not isinstance(row, dict) or not _valid_id(cid := row.get("Id")):
+                continue
+            labels = row.get("Labels")
+            if not isinstance(labels, dict) or labels.get(_SESSION) == self.session:
+                continue
+            if not all(
+                isinstance(labels.get(k), str) and re.fullmatch("[a-f0-9]{48}", labels[k]) for k in (_SESSION, _TOKEN)
+            ):
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PodmanError("Timed out checking shared Podman resources")
+            reply = api.request("GET", f"/containers/{cid}/json", statuses=(200, 404), timeout=remaining)
+            if reply.status == 200 and self._attached(reply.json(), cid, labels):
+                return True
+        return False
+
+
+def _valid_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
+
+
+class _Ledger:
+    def __init__(self, api: PodmanTransport):
+        self.api = api
+        self.session = secrets.token_hex(24)
+        self.intents: list[_Intent] = []
+        self.armed = False
+        self.closed = False
+
+    def ready(self) -> None:
+        if self.closed or self.armed:
+            raise PodmanError("Podman cleanup helper already initialized")
+        self.api.verify()
+        self.armed = True
+
+    def create(self, kind: str, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.armed or kind not in _ORDER or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise PodmanError("Invalid managed Podman create or inactive cleanup helper")
+        volumes = payload.get("volumes", []) if kind == "container" else []
+        if not volumes and kind != "volume":
+            return self._create(kind, name, payload)
+        with _volume_lock(time.monotonic() + self.api.timeout):
+            expected = {}
+            for volume in volumes:
+                source, dest = volume.get("Name"), volume.get("Dest")
+                if (
+                    not isinstance(source, str)
+                    or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", source)
+                    or not isinstance(dest, str)
+                ):
+                    raise PodmanError("Invalid managed Podman volume mount")
+                data = self._create("volume", source, {})
+                expected[source, dest] = _volume_identity(data, source)
+            return self._create(kind, name, payload, expected)
+
+    def _create(
+        self,
+        kind: str,
+        name: str,
+        payload: dict[str, Any],
+        expected: dict[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        item = _Intent(kind, name, self.session)
+        existing = item.inspect(self.api)
+        if existing is not None:
+            if kind == "volume":
+                _volume_identity(existing, name)
+                return existing
+            raise PodmanError(f"Podman {kind} name already exists", 409)
+        # Canonicalize case-insensitive Go JSON keys before adding reserved labels.
+        body = {k: v for k, v in payload.items() if k.lower() not in ("labels", "name", "ignoreifexists")}
+        labels = {k: v for key, values in payload.items() if key.lower() == "labels" for k, v in values.items()}
+        labels.update({_SESSION: item.session, _TOKEN: item.token})
+        if kind == "volume":
+            body.update(Name=name, Labels=labels, IgnoreIfExists=True)
+        else:
+            body.update(name=name, labels=labels)
+        self.intents.append(item)
+        try:
+            response = self.api.request(
+                "POST", f"/{kind}s/create", json_body=body, statuses=(200,) if kind == "network" else (201,)
+            )
+        except PodmanError as exc:
+            if exc.status == 409:
+                self.intents.remove(item)
+                if kind == "volume":
+                    shared = item.inspect(self.api)
+                    if shared is not None:
+                        _volume_identity(shared, name)
+                        return shared
+            elif (expected or kind == "volume") and exc.status is None:
+                item.reconcile(self.api, time.monotonic() + 3)
+            raise
+        return self._confirm(item, response.json(), expected)
+
+    def _confirm(
+        self, item: _Intent, result: Any, expected: dict[tuple[str, str], dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        kind, name = item.kind, item.name
+        if not isinstance(result, dict):
+            raise PodmanError("Invalid Libpod create response")
+        if kind == "volume":
+            item.matches(result)
+        else:
+            identity = result.get("id" if kind == "network" else "Id")
+            if not _valid_id(identity):
+                raise PodmanError("Missing full ID in Libpod create response")
+            item.identity = identity
+        current = item.inspect(self.api)
+        if current is None or not item.matches(current):
+            if kind == "volume" and current is not None and not item.identity:
+                if _volume_identity(current, name) != _volume_identity(result, name):
+                    raise PodmanError("Podman volume changed during create")
+                self.intents.remove(item)
+                return current
+            raise PodmanError(f"Cannot verify ownership of created Podman {kind}")
+        for (source, dest), fingerprint in (expected or {}).items():
+            if not any(
+                isinstance(mount, dict)
+                and mount.get("Type") == "volume"
+                and mount.get("Name") == source
+                and mount.get("Destination") == dest
+                for mount in current.get("Mounts") or []
+            ):
+                raise PodmanError("Cannot verify Podman container volume mount")
+            volume = _Intent("volume", source, self.session).inspect(self.api)
+            if volume is None or _volume_identity(volume, source) != fingerprint:
+                raise PodmanError("Podman volume changed during container create")
+        return result
+
+    def cleanup(self) -> None:
+        self.armed = False
+        self.closed = True
+        deferred = []
+        for kind in _ORDER:
+            pending = [item for item in self.intents if item.kind == kind]
+            deadline = time.monotonic() + 15
+            delay = 0.05
+            while pending and time.monotonic() < deadline:
+                for item in pending.copy():
+                    if time.monotonic() >= deadline:
+                        break
+                    try:
+                        with _volume_lock(deadline) if kind == "volume" else nullcontext():
+                            if item.remove(self.api, deadline):
+                                pending.remove(item)
+                    except PodmanError:
+                        continue
+                if pending:
+                    time.sleep(delay)
+                    delay = min(1.0, delay * 2)
+            if kind != "container":
+                deferred.extend(pending)
+
+        # Finish every ordinary sweep before waiting on any sibling. Only a
+        # verified attachment renews the retry budget, independently per item.
+        self._wait_for_detach(deferred)
+
+    def _wait_for_detach(self, deferred: list[_Intent]) -> None:
+        waiting = [(item, time.monotonic() + 15) for item in deferred]
+        while waiting:
+            again = []
+            for item, deadline in waiting:
+                try:
+                    if item.shared(self.api):
+                        again.append((item, time.monotonic() + 15))
+                        continue
+                    # The last sibling may have detached during the probe.
+                    end = time.monotonic() + 3
+                    with _volume_lock(end) if item.kind == "volume" else nullcontext():
+                        if item.remove(self.api, end):
+                            continue
+                except PodmanError:
+                    pass
+                if time.monotonic() < deadline:
+                    again.append((item, deadline))
+            waiting = again
+            if waiting:
+                time.sleep(5)
+
+
+def _frame(message: dict[str, Any]) -> bytes:
+    encoded = json.dumps(message).encode()
+    if len(encoded) > _MAX_FRAME:
+        raise PodmanError("Podman helper message too large")
+    return len(encoded).to_bytes(4, "big") + encoded
+
+
+def _receive(channel: socket.socket) -> dict[str, Any]:
+    def read(size: int) -> bytes:
+        data = bytearray()
+        while len(data) < size:
+            part = channel.recv(min(65536, size - len(data)))
+            if not part:
+                raise EOFError
+            data.extend(part)
+        return bytes(data)
+
+    size = int.from_bytes(read(4), "big")
+    if size > _MAX_FRAME:
+        raise PodmanError("Podman helper message too large")
+    data = json.loads(read(size))
+    if not isinstance(data, dict):
+        raise PodmanError("Invalid Podman helper response")
+    return data
+
+
+def _serve() -> None:
+    with socket.socket(fileno=int(sys.argv[1])) as channel, socket.socket(fileno=int(sys.argv[4])) as lease:
+        ledger = _Ledger(PodmanTransport(sys.argv[2], timeout=float(sys.argv[3])))
+        try:
+            ledger.ready()
+            channel.sendall(_frame({"ready": True}))
+            poll = select.poll()
+            poll.register(lease, select.POLLIN)
+            poll.register(channel, select.POLLIN)
+            while lease.fileno() not in dict(poll.poll()):
+                request = _receive(channel)
+                try:
+                    reply = {"result": ledger.create(**request)}
+                except PodmanError as exc:
+                    channel.sendall(_frame({"error": str(exc), "status": exc.status}))
+                else:
+                    channel.sendall(_frame(reply))
+        except (EOFError, OSError, PodmanError):
+            return
+        finally:
+            # Even a broken command stream is not evidence of owner death.
+            channel.close()
+            while lease.recv(1):
+                pass
+            ledger.cleanup()
+
+
+class PodmanSession:
+    def __init__(self, transport: PodmanTransport):
+        self._jobs: queue.SimpleQueue[tuple[bytes, float, Future[dict[str, Any]]] | None] = queue.SimpleQueue()
+        self._timeout = transport.timeout
+        root = str(Path(__file__).resolve().parents[2])
+        code = f"import sys; sys.path.insert(0,{root!r}); from testcontainers.core._podman_lifecycle import _serve; _serve()"
+        self._channel, peer = socket.socketpair()
+        self._lease, reader = socket.socketpair()
+        try:
+            with peer, reader:
+                self._process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        code,
+                        str(peer.fileno()),
+                        transport.socket_path,
+                        str(transport.timeout),
+                        str(reader.fileno()),
+                    ],
+                    pass_fds=(peer.fileno(), reader.fileno()),
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            threading.Thread(target=self._wait, daemon=True).start()
+            self._channel.settimeout(3 * transport.timeout + 5)
+            if not _receive(self._channel).get("ready"):
+                raise PodmanError("Podman cleanup helper not ready")
+            threading.Thread(target=self._dispatch, daemon=True).start()
+        except BaseException as exc:
+            self._lease.close()
+            self._channel.close()
+            if isinstance(exc, (OSError, EOFError)):
+                raise PodmanError("Cannot establish Podman cleanup helper") from exc
+            raise
+
+    def _wait(self) -> None:
+        self._process.wait()
+        self._channel.close()
+        self._jobs.put(None)
+
+    def _dispatch(self) -> None:
+        # Only this thread touches the command stream after readiness. An
+        # interrupted caller can neither truncate a frame nor steal a reply.
+        while (job := self._jobs.get()) is not None:
+            frame, timeout, future = job
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                self._channel.settimeout(timeout)
+                self._channel.sendall(frame)
+                reply = _receive(self._channel)
+            except (OSError, EOFError, ValueError, PodmanError):
+                self._channel.close()
+                future.set_exception(PodmanError("Lost Podman cleanup helper"))
+            else:
+                future.set_result(reply)
+
+    def create(self, kind: _Kind, name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._channel.fileno() < 0:
+            raise PodmanError("Lost Podman cleanup helper")
+        frame = _frame({"kind": kind, "name": name, "payload": payload})
+        timeout = (4 + 4 * len(payload.get("volumes", []))) * self._timeout + 5
+        future: Future[dict[str, Any]] = Future()
+        try:
+            self._jobs.put((frame, timeout, future))
+            if self._channel.fileno() < 0:
+                raise PodmanError("Lost Podman cleanup helper")
+            reply = future.result(timeout)
+        except FutureTimeout as exc:
+            raise PodmanError("Timed out waiting for Podman cleanup helper") from exc
+        finally:
+            future.cancel()
+        if "error" in reply:
+            raise PodmanError(reply["error"], reply["status"])
+        result: dict[str, Any] = reply["result"]
+        return result
+
+
+_sessions: dict[str, PodmanSession] = {}
+_lock = threading.Lock()
+
+
+def _after_fork() -> None:
+    for session in _sessions.values():
+        session._channel.close()
+        session._lease.close()
+    _sessions.clear()
+    _lock.release()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_lock.acquire, after_in_parent=_lock.release, after_in_child=_after_fork)
+
+
+def get_session(transport: PodmanTransport) -> PodmanSession:
+    with _lock:
+        if transport.socket_path not in _sessions:
+            _sessions[transport.socket_path] = PodmanSession(transport)
+        return _sessions[transport.socket_path]

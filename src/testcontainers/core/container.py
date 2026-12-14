@@ -19,6 +19,8 @@ from docker.types import EndpointConfig
 from dotenv import dotenv_values
 from typing_extensions import Self, assert_never
 
+from testcontainers.core import _podman
+from testcontainers.core._podman_transport import PodmanUnsupportedError
 from testcontainers.core.config import ConnectionMode
 from testcontainers.core.config import testcontainers_config as c
 from testcontainers.core.docker_client import DockerClient
@@ -243,18 +245,24 @@ class DockerContainer:
         return self
 
     def start(self) -> Self:
-        if not c.ryuk_disabled and self.image != c.ryuk_image:
+        native = isinstance(getattr(self._docker, "_native", None), _podman.PodmanClient)
+        if not native and not c.ryuk_disabled and self.image != c.ryuk_image:
             logger.debug("Creating Ryuk container")
             Reaper.get_instance()
-        logger.info("Pulling image %s", self.image)
+        if not native:
+            logger.info("Pulling image %s", self.image)
         docker_client = self.get_docker_client()
         self._configure()
 
+        if native and self._network_aliases and not self._network:
+            raise PodmanUnsupportedError("Native Podman network aliases require an explicit network")
         network_kwargs = (
             {
                 "network": self._network.name,
                 "networking_config": {
-                    self._network.name: EndpointConfig(version.__version__, aliases=self._network_aliases)
+                    self._network.name: {"Aliases": self._network_aliases}
+                    if native
+                    else EndpointConfig(version.__version__, aliases=self._network_aliases)
                 },
             }
             if self._network
@@ -472,6 +480,8 @@ class Reaper:
 
     @classmethod
     def get_instance(cls) -> "Reaper":
+        if _podman.selected():
+            raise PodmanUnsupportedError("Ryuk is not available with native Podman")
         if Reaper._instance is None:
             with Reaper._lock:
                 if Reaper._instance is None:
