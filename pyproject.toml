@@ -3,7 +3,7 @@ name = "testcontainers"
 version = "4.15.0"  # auto-incremented by release-please
 description = "Python library for throwaway instances of anything that can run in a Docker container"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-file = ["LICENSE.txt"]
 
@@ -22,7 +22,6 @@ classifiers = [
   "Intended Audience :: Information Technology",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -63,8 +62,6 @@ cratedb = [
 db2 = [
   "sqlalchemy",
   "ibm_db_sa; platform_machine != 'aarch64' and platform_machine != 'arm64'",
-  # The 3.4 driver drops Python 3.10 without declaring Requires-Python.
-  "ibm_db>=3.3.0,<3.4; python_version < '3.11' and platform_machine != 'aarch64' and platform_machine != 'arm64'",
 ]
 elasticsearch = []
 generic = [
@@ -92,7 +89,7 @@ mailpit = ["cryptography"]
 memcached = []
 minio = ["minio>=7"]
 milvus = []
-mongodb = ["pymongo>=4.18.3", "dnspython>=2.9.2; python_version >= '3.11'"]
+mongodb = ["pymongo>=4.18.3", "dnspython>=2.9.2"]
 mqtt = []
 mssql = ["sqlalchemy", "pymssql>=2"]
 mysql = ["sqlalchemy", "pymysql[rsa]>=1"]
@@ -144,7 +141,6 @@ test = [
   "paramiko>=4",
   "twine>=7.0.0",
   "anyio>=4.14.2",
-  "tomli>=2.0; python_version < '3.11'", # required for pyproject.toml tests, TODO: remove once we drop py3.10 support
   "pytest-xdist>=3.8.0",
 ]
 lint = [
@@ -153,21 +149,19 @@ lint = [
   "ruff",
   "pre-commit>=4",
   "virtualenv>=21.14.13",
-  "filelock>=4.2.1; python_version >= '3.11'",
+  "filelock>=4.2.1",
   "types-docker>=7.1.0.20260518",
   "boto3-stubs-lite[boto3]",
 ]
 docs = [
-  "sphinx>=8; python_version < '3.11'",
-  "sphinx>=9; python_version >= '3.11'",
+  "sphinx>=9",
   # TODO: Remove upper bounds of mkdocs and trust the locking/updating instead
   "mkdocs>=1.5.3,<2.0.0",
   "mkdocs-material>=9.5.0,<10.0.0",
   "mkdocs-markdownextradata-plugin>=0.2.6,<0.3.0",
   "mkdocs-codeinclude-plugin>=0.2.1,<0.3.0",
   "mkdocs-include-markdown-plugin>=7.1.8,<8.0.0",
-  "wcmatch>=11.1; python_version < '3.11'",
-  "wcmatch>=11.2; python_version >= '3.11'",
+  "wcmatch>=11.2",
 ]
 dev = [
     {include-group = "test"},
@@ -250,6 +244,7 @@ concat = [
 ]
 
 [tool.ruff]
+# Keep Ruff's syntax modernization policy separate from the supported Python minimum.
 target-version = "py39"
 line-length = 120
 fix = true
@@ -306,7 +301,7 @@ strict = true
 parametrize-names-type = "csv"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 namespace_packages = true
 explicit_package_bases = true
 pretty = true

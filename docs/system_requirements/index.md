@@ -1,6 +1,6 @@
 # Python versions
 
-The library supports Python >= 3.9
+Testcontainers requires Python 3.11 or later.
 
 ## Updating your Python version
 
@@ -100,7 +100,7 @@ Cross-language environment and package manager (Python/R/C++).
 #### How to use
 
 ```bash
-conda create -n tc-env python=3.10
+conda create -n tc-env python=3.11
 conda activate tc-env
 conda install pip
 pip install testcontainers
@@ -127,7 +127,7 @@ Run your tests inside a Docker image, so everything (even Python itself) is cont
 #### How to use
 
 ```bash
-FROM python:3.10-slim
+FROM python:3.11-slim
 WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 RUN pip install poetry && poetry install --no-root
@@ -152,7 +152,7 @@ A tool to automate testing across multiple Python versions/environments.
 # tox.ini
 
 [tox]
-envlist = py39,py310,py311
+envlist = py311,py312,py313,py314
 
 [testenv]
 deps = pytest

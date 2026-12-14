@@ -1,7 +1,7 @@
 """Finite allocation model and production replay. Run with the lifecycle suite.
 
 Run both suites: uv run --no-sync pytest tests/core/test_podman_{allocation,lifecycle}.py
-Checker: project Python >=3.10, itertools exhaustive product. EVENTS and
+Checker: project Python >=3.11, itertools exhaustive product. EVENTS and
 NAMES configure 81 two-step traces replayed for each resource kind.
 One serial helper, either kind, two candidate names, one EOF after the
 request (including a lost reply), one stable occupant per name. _allocate

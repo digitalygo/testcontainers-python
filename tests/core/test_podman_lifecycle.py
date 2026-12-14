@@ -1,6 +1,6 @@
 """Bounded model and conformance: uv run --no-sync pytest tests/core/test_podman_lifecycle.py.
 
-Checker: project Python (>=3.10), itertools exhaustive product. One serial
+Checker: project Python (>=3.11), itertools exhaustive product. One serial
 helper, one request per kind in reverse dependency order, one EOF at any
 boundary (including inside POST), one delayed commit or replacement per
 request and one retry round. The helper's synchronous POST linearizes in-flight
