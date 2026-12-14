@@ -41,6 +41,13 @@ incomplete visibility. test_network_reply_name replays _Ledger.create,
 _Intent.reconcile and cleanup. Delays last through the first cleanup poll.
 A full ID fixes the lookup route even without a usable name. Only agreeing
 ID and requested-name inspections may precede a non-forced named DELETE.
+
+LABEL_TRACES varies one optional POST label, immediate or malformed
+readback through the first cleanup poll, and one definitive observation.
+Only positive facts constrain the first complete inspect. Once confirmed,
+even a change to an inspect-only label blocks cleanup. test_label_trace
+replays _Ledger.create and cleanup; test_network_removal_labels checks
+prompt removal against the same canonical labels on both lookup routes.
 """
 
 import secrets
@@ -52,6 +59,7 @@ from typing import Any
 import pytest
 
 from testcontainers.core import _podman_lifecycle as life
+from testcontainers.core._podman import PodmanNetwork
 from testcontainers.core._podman_transport import PodmanError, PodmanTransport
 
 from .test_podman_lifecycle import Reply
@@ -98,6 +106,50 @@ NETWORK_REPLIES: tuple[tuple[object, object, str, str], ...] = tuple(
         ("immediate", "miss", "partial"),
     )
 )
+
+
+LABEL_TRACES = tuple(
+    (kind, extra, delayed, change)
+    for kind, extra, delayed in product(("volume", "network"), (None, [1], "valid"), (False, True))
+    for change in (
+        None,
+        "known",
+        "extra",
+        life._SESSION,
+        life._TOKEN,
+        "Driver" if kind == "volume" else "id",
+        "after",
+        "added",
+    )
+    if change not in ("after", "added") or not delayed
+)
+
+
+def label_model(extra: object, delayed: bool, change: str | None) -> tuple[bool, bool]:
+    known = {life._SESSION, life._TOKEN, "known", "identity"}
+    if extra == "valid":
+        known.add("extra")
+    complete = known | {"canonical", "extra"}
+    conflict = "identity" if change in ("Driver", "id") else change
+    visible = complete - {conflict}
+    confirmed = not delayed and known <= visible
+    # Malformed polls cannot add or discard facts before the definitive poll.
+    if not confirmed:
+        return False, known <= visible
+    cleanup = visible.copy()
+    if change == "after":
+        cleanup.remove("canonical")
+    if change == "added":
+        cleanup.add("new")
+    return True, cleanup == visible
+
+
+def test_model_labels() -> None:
+    for _, extra, delayed, change in LABEL_TRACES:
+        confirmed, deleted = label_model(extra, delayed, change)
+        assert not delayed or not confirmed
+        assert deleted == (change is None or (change == "extra" and extra != "valid"))
+        assert not confirmed or deleted or change in ("after", "added")
 
 
 def network_reply_model(name: object, identity: object, visible: str, delay: str) -> tuple[bool, str, bool]:
@@ -252,6 +304,83 @@ class AllocationDaemon(PodmanTransport):
         if event in ("absent", "lost", "mismatch", "server"):
             raise PodmanError("uncertain", 500 if event == "server" else None)
         return Reply({} if event == "malformed" else obj, 201 if self.kind == "volume" else 200)
+
+
+@pytest.mark.parametrize("kind,extra,delayed,change", LABEL_TRACES)
+def test_label_trace(
+    kind: str, extra: object, delayed: bool, change: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = NAMES[0]
+    key = "Labels" if kind == "volume" else "labels"
+    confirmed, deleted = label_model(extra, delayed, change)
+
+    class Labelled(AllocationDaemon):
+        polls = 0
+
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            reply = super().request(method, path, **kwargs)
+            if method == "POST":
+                current = reply.json()
+                labels = {**current[key], "known": "fixed"}
+                result = {**current, key: {**labels, "extra": extra}}
+                current[key] = {**labels, "extra": "valid", "canonical": "inspect-only"}
+                if change in ("known", "extra", life._SESSION, life._TOKEN):
+                    current[key][change] = "other"
+                elif change in ("Driver", "id"):
+                    current[change] = "1" * 64
+                return Reply(result, reply.status)
+            if method == "GET" and self.objects and delayed:
+                self.polls += int(self.ledger.closed)
+                if self.polls < 2:
+                    return Reply({**reply.json(), key: {life._TOKEN: "foreign", "extra": []}})
+            return reply
+
+    api = Labelled(kind, ("success", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    ticks = iter(range(500))
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    if confirmed:
+        assert api.ledger.create(kind, None, {}) == api.objects[name]
+        if change in ("after", "added"):
+            api.objects[name][key]["canonical" if change == "after" else "new"] = "changed"
+    else:
+        with pytest.raises(PodmanError):
+            api.ledger.create(kind, None, {})
+    (intent,) = api.ledger.intents
+    assert intent.verified == confirmed
+    api.ledger.cleanup()
+    assert not delayed or api.polls >= 2
+    assert api.deleted == ([name] if deleted else [])
+
+
+@pytest.mark.parametrize("mismatch", [None, NETWORK_ID, NAMES[0]])
+def test_network_removal_labels(mismatch: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Network(AllocationDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            reply = super().request(method, path, **kwargs)
+            if method == "POST":
+                current = reply.json()
+                current["labels"]["canonical"] = "inspect-only"
+                return Reply({**current, "labels": {**current["labels"], "canonical": []}})
+            if method == "GET" and self.objects and path == f"/networks/{mismatch}/json" and removing:
+                current = reply.json()
+                return Reply({**current, "labels": {**current["labels"], "canonical": "changed"}})
+            return reply
+
+    api = Network("network", ("success", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    removing = False
+    result = api.ledger.create("network", None, {})
+    network = PodmanNetwork(api, result["id"], result["name"], result["labels"])
+    removing = True
+    if mismatch:
+        with pytest.raises(PodmanError, match="identity"):
+            network.remove()
+    else:
+        network.remove()
+    api.ledger.cleanup()
+    assert api.deleted == ([] if mismatch else [NAMES[0]])
 
 
 def partial_volume_daemon(missing: tuple[str, ...], event: str, changed: str | None) -> AllocationDaemon:

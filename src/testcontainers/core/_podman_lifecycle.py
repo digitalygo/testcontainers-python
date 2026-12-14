@@ -127,6 +127,7 @@ class _Intent:
     token: str = field(default_factory=lambda: secrets.token_hex(24))
     identity: str = ""
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    label_facts: dict[str, str] = field(default_factory=dict)
     verified: bool = False
     create_name_conflict: bool = False
 
@@ -157,16 +158,18 @@ class _Intent:
             if not required.issubset(_volume_facts(data)):
                 raise PodmanError("Incomplete Libpod volume inspect")
 
-    def _matches_create(self, data: dict[str, Any], name: object, identity: Any) -> bool:
+    def _matches_create(self, data: dict[str, Any], name: object, identity: Any, labels: dict[str, Any]) -> bool:
         # Both reserved labels bind valid create facts even without a usable
         # name. A contradictory name permanently rules out either target.
         if self.verified or self.create_name_conflict:
             return False
+        # A qualified POST can supply individual facts, never a complete label set.
+        self.label_facts = {k: v for k, v in labels.items() if isinstance(v, str)}
         self.create_name_conflict = _valid_name(name) and name != self.name
         if self.kind == "volume":
             if self.create_name_conflict:
                 return False
-            self.fingerprint = {"Labels": data["Labels"], **_volume_facts(data)}
+            self.fingerprint = _volume_facts(data)
             if any(k in data and k not in self.fingerprint for k in _VOLUME_OPTIONAL):
                 raise PodmanError("Invalid Libpod volume create identity")
             if name != self.name:
@@ -184,7 +187,7 @@ class _Intent:
         expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
         if fingerprint != expected:
             return False
-        self.fingerprint = fingerprint
+        self.fingerprint = {**fingerprint, "Labels": data["Labels"].copy()}
         return True
 
     def matches(self, data: Any, *, provisional: bool = False) -> bool:
@@ -203,15 +206,24 @@ class _Intent:
         if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
             return False
         if provisional:
-            return self._matches_create(data, name, identity)
+            return self._matches_create(data, name, identity, labels)
+        return self._matches_inspect(data, name, identity, labels)
+
+    def _matches_inspect(self, data: dict[str, Any], name: object, identity: Any, labels: dict[str, str]) -> bool:
         if self.create_name_conflict or name != self.name or not isinstance(identity, str):
             return False
         if self.identity and identity != self.identity:
+            return False
+        if not self.label_facts.items() <= labels.items():
+            return False
+        if self.kind == "network" and self.verified and self.label_facts != labels:
             return False
         if self.kind == "volume" and not self._matches_volume(data):
             return False
         # A name lookup binds the ID but cannot establish visibility by ID.
         self.verified = self.kind == "volume" or bool(self.identity)
+        if self.kind == "network" and self.verified:
+            self.label_facts = labels.copy()
         self.identity = identity
         return True
 
@@ -504,7 +516,7 @@ class _Ledger:
             raise PodmanError(f"Cannot verify ownership of created Podman {kind}")
         if expected:
             self._verify_mounts(current, expected)
-        return current if kind == "volume" else result
+        return result if kind == "container" else current
 
     def _verify_mounts(self, current: dict[str, Any], expected: dict[tuple[str, str], dict[str, Any]]) -> None:
         for (source, dest), fingerprint in expected.items():
