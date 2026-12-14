@@ -144,7 +144,9 @@ class _Intent:
             raise PodmanError("Invalid Libpod inspect labels")
         if self.kind == "volume":
             _volume_identity(data, name)
-            if any(not isinstance(data.get(k), str) or not data[k] for k in self.fingerprint if k != "Labels"):
+            # Libpod 5.4.2 reports both fields from config for normal local volumes.
+            required = (self.fingerprint.keys() - {"Labels"}) | {"Driver", "Mountpoint"}
+            if any(not isinstance(data.get(k), str) or not data[k] for k in required):
                 raise PodmanError("Incomplete Libpod volume inspect")
 
     def matches(self, data: Any, *, provisional: bool = False) -> bool:
@@ -166,7 +168,9 @@ class _Intent:
             return False
         if self.kind == "volume":
             fingerprint = _volume_identity(data, self.name)
-            if self.fingerprint and fingerprint != self.fingerprint:
+            # A truncated 201 can constrain the first inspect, not define its full shape.
+            expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
+            if fingerprint != expected:
                 return False
             self.fingerprint = fingerprint
         elif not _valid_id(identity):
@@ -459,7 +463,7 @@ class _Ledger:
             raise PodmanError(f"Cannot verify ownership of created Podman {kind}")
         if expected:
             self._verify_mounts(current, expected)
-        return result
+        return current if kind == "volume" else result
 
     def _verify_mounts(self, current: dict[str, Any], expected: dict[tuple[str, str], dict[str, Any]]) -> None:
         for (source, dest), fingerprint in expected.items():

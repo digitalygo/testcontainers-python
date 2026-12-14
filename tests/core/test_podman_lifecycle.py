@@ -243,7 +243,13 @@ class Daemon(PodmanTransport):
             if kind != "volume" or "user" in labels:
                 assert labels["user"] == "ok"
             obj = {
-                "volume": {"Name": kind, "Labels": labels, "CreatedAt": "first"},
+                "volume": {
+                    "Name": kind,
+                    "Labels": labels,
+                    "CreatedAt": "first",
+                    "Driver": "local",
+                    "Mountpoint": "/volume",
+                },
                 "container": {"Name": kind, "Id": identity, "Config": {"Labels": labels}},
                 "network": {"name": kind, "id": identity, "labels": labels},
             }[kind]
@@ -334,7 +340,13 @@ def test_racing_conflict(kind: str) -> None:
             if method == "POST":
                 labels = {"user": "other"}
                 self.objects[kind] = {
-                    "volume": {"Name": kind, "Labels": labels, "CreatedAt": "other"},
+                    "volume": {
+                        "Name": kind,
+                        "Labels": labels,
+                        "CreatedAt": "other",
+                        "Driver": "local",
+                        "Mountpoint": "/volume",
+                    },
                     "network": {"name": kind, "id": "a" * 64, "labels": labels},
                     "container": {"Name": kind, "Id": "a" * 64, "Config": {"Labels": labels}},
                 }[kind]
@@ -768,7 +780,7 @@ def test_ipc(tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch) -> None
             if len(objects) == 1:
                 started.set()
                 assert release.wait(3)
-            obj = objects[body["Name"]] = dict(body, CreatedAt="first")
+            obj = objects[body["Name"]] = dict(body, CreatedAt="first", Driver="local", Mountpoint="/volume")
             self.send_response(201)
             self.end_headers()
             self.wfile.write(json.dumps(obj).encode())
