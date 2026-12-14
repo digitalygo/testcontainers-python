@@ -111,6 +111,14 @@ def _volume_identity(data: dict[str, Any], name: str) -> dict[str, Any]:
     return {k: data[k] for k in ("CreatedAt", "Driver", "Mountpoint", "Id", "ID", "Labels") if data.get(k)}
 
 
+_VOLUME_REQUIRED = ("CreatedAt", "Driver", "Mountpoint")
+_VOLUME_OPTIONAL = ("Id", "ID")
+
+
+def _volume_facts(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: data[k] for k in (*_VOLUME_REQUIRED, *_VOLUME_OPTIONAL) if isinstance(data.get(k), str) and data[k]}
+
+
 @dataclass
 class _Intent:
     kind: str
@@ -143,11 +151,30 @@ class _Intent:
         ):
             raise PodmanError("Invalid Libpod inspect labels")
         if self.kind == "volume":
-            _volume_identity(data, name)
-            # Libpod 5.4.2 reports both fields from config for normal local volumes.
-            required = (self.fingerprint.keys() - {"Labels"}) | {"Driver", "Mountpoint"}
-            if any(not isinstance(data.get(k), str) or not data[k] for k in required):
+            # Missing known IDs and explicitly malformed IDs are inconclusive too.
+            required = set(_VOLUME_REQUIRED).union(self.fingerprint, data.keys() & _VOLUME_OPTIONAL) - {"Labels"}
+            if not required.issubset(_volume_facts(data)):
                 raise PodmanError("Incomplete Libpod volume inspect")
+
+    def _matches_volume(self, data: dict[str, Any], provisional: bool) -> bool:
+        if "Name" in data and data["Name"] != self.name:
+            return False
+        if provisional:
+            # Both ownership labels bind a truncated reply to this request. Save
+            # positive constraints even if the reply cannot confirm the name.
+            if self.verified:
+                return False
+            self.fingerprint = {"Labels": data["Labels"], **_volume_facts(data)}
+            if any(k in data and k not in self.fingerprint for k in _VOLUME_OPTIONAL):
+                raise PodmanError("Invalid Libpod volume create identity")
+            return "Name" in data
+        fingerprint = _volume_identity(data, self.name)
+        # A truncated 201 can constrain the first inspect, not define its full shape.
+        expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
+        if fingerprint != expected:
+            return False
+        self.fingerprint = fingerprint
+        return True
 
     def matches(self, data: Any, *, provisional: bool = False) -> bool:
         if not isinstance(data, dict):
@@ -164,16 +191,12 @@ class _Intent:
             self._validate_inspect(name, identity, labels, data)
         if not isinstance(labels, dict) or labels.get(_SESSION) != self.session or labels.get(_TOKEN) != self.token:
             return False
-        if name != self.name or not isinstance(identity, str) or (self.identity and identity != self.identity):
-            return False
         if self.kind == "volume":
-            fingerprint = _volume_identity(data, self.name)
-            # A truncated 201 can constrain the first inspect, not define its full shape.
-            expected = self.fingerprint if self.verified else fingerprint | self.fingerprint
-            if fingerprint != expected:
+            if not self._matches_volume(data, provisional):
                 return False
-            self.fingerprint = fingerprint
         elif not _valid_id(identity):
+            return False
+        if name != self.name or not isinstance(identity, str) or (self.identity and identity != self.identity):
             return False
         self.identity = identity
         self.verified = self.verified or not provisional

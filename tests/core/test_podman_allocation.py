@@ -18,8 +18,9 @@ and delete only the matching object. test_visibility replays both kinds.
 A successful readback instead makes a later 404 terminal, as replayed by
 three-kind test_transitions (missing) and test_verified_absence.
 
-PARTIAL_VOLUMES replays three truncated 201 shapes against one complete
-readback, delayed visibility, or conflicting evidence. A complete matching
+PARTIAL_VOLUMES replays every subset of required 201 fingerprint fields
+against complete readback, delayed visibility, or a change to each known
+field (also with Name omitted but both ownership labels present). A complete matching
 inspect seals the fingerprint. An incomplete inspect cannot authorize DELETE
 or retire the intent, even if a known field appears to conflict.
 """
@@ -27,7 +28,7 @@ or retire the intent, even if a known field appears to conflict.
 import secrets
 import sys
 import time
-from itertools import product
+from itertools import combinations, product
 from typing import Any
 
 import pytest
@@ -49,19 +50,31 @@ VOLUME_TRACES = {
     "owned": ("owned", ("owned",)),
     "miss": ("miss", ("owned",)),
     "delayed": ("partial", ("partial", "owned")),
+    "malformed": ("partial", ("partial", "owned")),
     "foreign": ("foreign", ("foreign",)),
     "changed": ("replacement", ("replacement",)),
     "replaced": ("owned", ("replacement",)),
 }
-PARTIAL_VOLUMES = tuple(product((("Driver",), ("Mountpoint",), ("Driver", "Mountpoint")), VOLUME_TRACES))
+VOLUME_FIELDS = ("Driver", "Mountpoint", "CreatedAt")
+PARTIAL_VOLUMES = tuple(
+    ((*missing, "Name") if missing_name else missing, event, changed)
+    for count in range(len(VOLUME_FIELDS) + 1)
+    for missing in combinations(VOLUME_FIELDS, count)
+    for event in VOLUME_TRACES
+    for changed in (VOLUME_FIELDS if event == "changed" else (None,))
+    if changed not in missing
+    for missing_name in ((False, True) if changed else (False,))
+)
 
 
 def test_model_partial_volume() -> None:
-    for _, event in PARTIAL_VOLUMES:
+    for missing, event, changed in PARTIAL_VOLUMES:
         readback, cleanup = VOLUME_TRACES[event]
+        known = set(VOLUME_FIELDS).difference(missing)
+        assert (changed in known) == (readback == "replacement")
         assert (readback == "owned") == (event in ("owned", "replaced"))
         definitive = next(obs for obs in cleanup if obs != "partial")
-        assert (definitive == "owned") == (event in ("owned", "miss", "delayed"))
+        assert (definitive == "owned") == (event in ("owned", "miss", "delayed", "malformed"))
 
 
 def test_model_visibility() -> None:
@@ -172,7 +185,9 @@ class AllocationDaemon(PodmanTransport):
         return Reply({} if event == "malformed" else obj, 201 if self.kind == "volume" else 200)
 
 
-def partial_volume_daemon(missing: tuple[str, ...], event: str) -> AllocationDaemon:
+def partial_volume_daemon(missing: tuple[str, ...], event: str, changed: str | None) -> AllocationDaemon:
+    absent = missing[0] if missing else "CreatedAt"
+
     class Partial(AllocationDaemon):
         polls = 0
 
@@ -182,30 +197,35 @@ def partial_volume_daemon(missing: tuple[str, ...], event: str) -> AllocationDae
                 result = {k: v for k, v in reply.json().items() if k not in missing}
                 if event == "foreign":
                     reply.json()["Labels"] = {**result["Labels"], life._TOKEN: "other"}
-                if event == "changed":
-                    known = next(k for k in ("Driver", "Mountpoint", "CreatedAt") if k not in missing)
-                    reply.json()[known] = "different"
+                if changed is not None:
+                    reply.json()[changed] = "different"
                 return Reply(result, 201)
             if method == "GET" and self.objects and event == "miss" and not self.ledger.closed:
                 return Reply(None, 404)
-            if method == "GET" and self.objects and event == "delayed":
+            if method == "GET" and self.objects and event in ("delayed", "malformed"):
                 self.polls += int(self.ledger.closed)
                 if self.polls < 2:
                     partial = reply.json().copy()
-                    del partial[missing[0]]
-                    if self.polls:
-                        partial["CreatedAt"] = "inconclusive"
+                    if event == "malformed":
+                        partial["ID" if self.polls else "Id"] = []
+                    else:
+                        del partial[absent]
+                        partial["Driver" if absent == "CreatedAt" else "CreatedAt"] = "inconclusive"
                     return Reply(partial)
-            if method == "DELETE" and event == "delayed":
+            if method == "DELETE" and event in ("delayed", "malformed"):
                 assert self.polls == 2
             return reply
 
     return Partial("volume", ("success", "success"))
 
 
-@pytest.mark.parametrize("missing,event", PARTIAL_VOLUMES)
-def test_partial_volume(missing: tuple[str, ...], event: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    api = partial_volume_daemon(missing, event)
+@pytest.mark.parametrize(
+    "missing,event,changed", PARTIAL_VOLUMES, ids=lambda v: "+".join(v) if isinstance(v, tuple) else None
+)
+def test_partial_volume(
+    missing: tuple[str, ...], event: str, changed: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = partial_volume_daemon(missing, event, changed)
     monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
     ticks = iter(range(500))
     monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
@@ -215,7 +235,7 @@ def test_partial_volume(missing: tuple[str, ...], event: str, monkeypatch: pytes
     if readback == "owned":
         assert api.ledger.create("volume", None, {}) == api.objects[name]
         if event == "replaced":
-            api.objects[name][missing[0]] = "replacement"
+            api.objects[name][missing[0] if missing else "CreatedAt"] = "replacement"
     else:
         with pytest.raises(PodmanError):
             api.ledger.create("volume", None, {})
@@ -224,6 +244,28 @@ def test_partial_volume(missing: tuple[str, ...], event: str, monkeypatch: pytes
     api.ledger.cleanup()
     assert api.deleted == ([name] if cleanup[-1] == "owned" else [])
     assert bool(api.objects) == (event in ("foreign", "changed", "replaced"))
+
+
+@pytest.mark.parametrize("changed", ["Driver", "Id"])
+def test_malformed_volume_reply(changed: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    class Malformed(AllocationDaemon):
+        def request(self, method: str, path: str, **kwargs: Any) -> Any:
+            reply = super().request(method, path, **kwargs)
+            if method == "POST":
+                current = reply.json()
+                current["Id"] = "original"
+                result = dict(current, ID=[])
+                del result["CreatedAt"]
+                current[changed] = "different"
+                return Reply(result, 201)
+            return reply
+
+    api = Malformed("volume", ("success", "success"))
+    monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
+    with pytest.raises(PodmanError):
+        api.ledger.create("volume", None, {})
+    api.ledger.cleanup()
+    assert not api.deleted
 
 
 @pytest.mark.parametrize("kind", ["network", "volume"])
