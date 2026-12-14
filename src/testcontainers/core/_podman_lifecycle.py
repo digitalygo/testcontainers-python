@@ -145,7 +145,7 @@ class _Intent:
 
     def _validate_inspect(self, name: Any, identity: Any, labels: Any, data: dict[str, Any]) -> None:
         # Missing or malformed evidence is not proof of a replacement.
-        if not isinstance(name, str) or not name or (self.kind != "volume" and not _valid_id(identity)):
+        if not _valid_name(name) or (self.kind != "volume" and not _valid_id(identity)):
             raise PodmanError("Invalid Libpod inspect identity")
         if labels is not None and (
             not isinstance(labels, dict) or not all(isinstance(v, str) for v in labels.values())
@@ -162,7 +162,7 @@ class _Intent:
         # name. A contradictory name permanently rules out either target.
         if self.verified or self.create_name_conflict:
             return False
-        self.create_name_conflict = isinstance(name, str) and bool(name) and name != self.name
+        self.create_name_conflict = _valid_name(name) and name != self.name
         if self.kind == "volume":
             if self.create_name_conflict:
                 return False
@@ -316,6 +316,10 @@ class _Intent:
         return False
 
 
+def _valid_name(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", value) is not None
+
+
 def _valid_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
 
@@ -371,7 +375,7 @@ class _Ledger:
                 raise PodmanError("Managed Podman names must be generated internally")
             with _volume_lock(time.monotonic() + self.api.timeout) if kind == "volume" else nullcontext():
                 return self._allocate(kind, payload)
-        if not name or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+        if not _valid_name(name):
             raise PodmanError("Invalid managed Podman container name")
         if not payload.get("volumes"):
             return self._create(kind, name, payload)
@@ -387,7 +391,7 @@ class _Ledger:
                     source = volume["Name"] = data["Name"]
                 else:
                     source = volume["Name"]
-                    if not isinstance(source, str) or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]*", source):
+                    if not _valid_name(source):
                         raise PodmanError("Invalid managed Podman volume mount")
                     data = self._explicit_volume(source)
                 expected[source, dest] = _volume_identity(data, source)

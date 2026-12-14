@@ -401,6 +401,23 @@ class MountDaemon(Daemon):
 
 
 @pytest.mark.parametrize("kind", ["network", "volume"])
+def test_shared_requires_valid_name(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = Daemon(("owned",) * 3)
+    ledger = life._Ledger(api)
+    ledger.ready()
+    monkeypatch.setattr(life, "_new_name", lambda: kind)
+    ledger.create(kind, None, {"labels": {"user": "ok"}})
+    (intent,) = ledger.intents
+    field = "name" if kind == "network" else "Name"
+    api.objects[kind][field] = "tc invalid"
+    with pytest.raises(PodmanError, match="inspect identity"):
+        intent.shared(api)
+    api.objects[kind][field] = "other"
+    assert not intent.shared(api)
+    assert not api.deleted
+
+
+@pytest.mark.parametrize("kind", ["network", "volume"])
 @pytest.mark.parametrize(
     "mode", ["detach", "external", "external-detach", "replacement", "mismatch", "unrelated", "outage", *RENEWED]
 )

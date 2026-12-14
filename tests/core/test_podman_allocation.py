@@ -30,7 +30,9 @@ inspect seals the fingerprint. An incomplete inspect cannot authorize DELETE
 or retire the intent, even if a known field appears to conflict.
 VOLUME_NAMES varies the labelled 201 name and one known Driver or Id change.
 Only an exact name permits create. Missing or malformed names allow recovery
-by matching inspect; a different name rules out both targets permanently.
+by matching inspect; a valid different name rules out both targets permanently.
+Name syntax includes only ASCII alphanumerics initially, then also _, . and -.
+Invalid inspect names leave cleanup pending on both name and full ID routes.
 test_volume_reply_name replays _Ledger.create, reconciliation and EOF cleanup.
 
 NETWORK_REPLIES crosses the same labelled name classes with full, missing
@@ -60,7 +62,7 @@ EVENTS = (*COLLISIONS, "success", "lost", "absent", "mismatch", "malformed", "se
 NAMES = ("tc-" + "0" * 26, "tc-" + "1" * 26)
 
 
-VISIBILITY = tuple(product(("miss", "error"), ("miss", "malformed", "partial"), ("owned", "replacement")))
+VISIBILITY = tuple(product(("miss", "error"), ("miss", "malformed", "partial", "bad-name"), ("owned", "replacement")))
 # Event -> readback, cleanup observations. Reconciliation repeats the readback.
 VOLUME_TRACES = {
     "owned": ("owned", ("owned",)),
@@ -83,7 +85,9 @@ PARTIAL_VOLUMES = tuple(
 )
 
 
-REPLY_NAMES = (..., None, [1], 0, "", *NAMES)
+INCOMPLETE_NAMES = (..., None, [1], 0, "", "tc invalid", "../tc", " tc", "tc\n", "_tc", "tc/other", "tç")
+CONFLICT_NAMES = (NAMES[1], "1.a_B-c")
+REPLY_NAMES = (*INCOMPLETE_NAMES, NAMES[0], *CONFLICT_NAMES)
 VOLUME_NAMES = tuple(product(REPLY_NAMES, (None, "Driver", "Id")))
 NETWORK_ID = "0" * 64
 NETWORK_REPLIES: tuple[tuple[object, object, str, str], ...] = tuple(
@@ -98,7 +102,7 @@ NETWORK_REPLIES: tuple[tuple[object, object, str, str], ...] = tuple(
 
 def network_reply_model(name: object, identity: object, visible: str, delay: str) -> tuple[bool, str, bool]:
     bound = identity == NETWORK_ID
-    consistent = name != NAMES[1] and (not bound or visible == identity)
+    consistent = name not in CONFLICT_NAMES and (not bound or visible == identity)
     matched = delay == "immediate" and consistent
     confirmed = matched and name == NAMES[0] and bound
     lookup = NETWORK_ID if bound else visible if matched else NAMES[0]
@@ -111,15 +115,15 @@ def test_model_network_reply() -> None:
         if identity == NETWORK_ID:
             assert lookup == identity
             assert not deleted or visible == identity
-        if name == NAMES[1]:
+        if name in CONFLICT_NAMES:
             assert not deleted
         assert confirmed == (delay == "immediate" and name == NAMES[0] and identity == visible)
-        assert deleted == (name != NAMES[1] and (identity != NETWORK_ID or identity == visible))
+        assert deleted == (name not in CONFLICT_NAMES and (identity != NETWORK_ID or identity == visible))
 
 
 def volume_name_model(name: object, changed: str | None) -> tuple[bool, list[str]]:
     confirmed = name == NAMES[0] and changed is None
-    recoverable = not isinstance(name, str) or not name
+    recoverable = name in INCOMPLETE_NAMES
     deleted = [NAMES[0]] if confirmed or (recoverable and changed is None) else []
     return confirmed, deleted
 
@@ -129,7 +133,7 @@ def test_model_volume_name() -> None:
         confirmed, deleted = volume_name_model(name, changed)
         assert confirmed == (name == NAMES[0] and bool(deleted))
         assert set(deleted) <= {NAMES[0]}
-        assert bool(deleted) == (changed is None and name != NAMES[1])
+        assert bool(deleted) == (changed is None and name not in CONFLICT_NAMES)
 
 
 def test_model_partial_volume() -> None:
@@ -311,6 +315,22 @@ def test_partial_volume(
     assert bool(api.objects) == (event in ("foreign", "changed", "replaced"))
 
 
+@pytest.mark.parametrize("name", REPLY_NAMES)
+@pytest.mark.parametrize("kind", ["network", "volume"])
+@pytest.mark.parametrize("foreign", [life._SESSION, life._TOKEN])
+def test_reply_requires_both_labels(name: object, kind: str, foreign: str) -> None:
+    item = life._Intent(kind, NAMES[0], "session")
+    labels = {life._SESSION: item.session, life._TOKEN: item.token, foreign: "other"}
+    network = kind == "network"
+    reply: dict[str, Any] = {"labels": labels, "id": NETWORK_ID} if network else {"Labels": labels, "Driver": "local"}
+    if name is not ...:
+        reply["name" if network else "Name"] = name
+    assert not item.matches(reply, provisional=True)
+    assert not item.identity
+    assert not item.fingerprint
+    assert not item.create_name_conflict
+
+
 @pytest.mark.parametrize("name,identity,visible,delay", NETWORK_REPLIES)
 def test_network_reply_name(
     name: object, identity: object, visible: str, delay: str, monkeypatch: pytest.MonkeyPatch
@@ -443,8 +463,7 @@ def test_visibility(kind: str, readback: str, first: str, final: str, monkeypatc
         posts = 0
 
         def request(self, method: str, path: str, **kwargs: Any) -> Any:
-            if method == "POST":
-                self.posts += 1
+            self.posts += int(method == "POST")
             if method == "GET" and self.objects:
                 if not self.ledger.closed:
                     if readback == "error":
@@ -452,6 +471,9 @@ def test_visibility(kind: str, readback: str, first: str, final: str, monkeypatc
                     return Reply(None, 404)
                 self.polls += 1
                 if self.polls == 1:
+                    if first == "bad-name":
+                        field = "name" if kind == "network" else "Name"
+                        return Reply({**self.objects[NAMES[0]], field: "../tc"})
                     if first == "partial":
                         partial = self.objects[NAMES[0]].copy()
                         del partial["labels" if kind == "network" else "Driver"]
@@ -479,14 +501,14 @@ def test_visibility(kind: str, readback: str, first: str, final: str, monkeypatc
 
 
 @pytest.mark.parametrize("kind", ["network", "container"])
-@pytest.mark.parametrize("malformed", [False, True])
-@pytest.mark.parametrize("final", ["owned", "replacement", life._SESSION, life._TOKEN])
-def test_id_visibility(kind: str, malformed: bool, final: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("malformed", ["none", "empty", "name", "id"])
+@pytest.mark.parametrize("final", ["owned", "replacement", "conflict", life._SESSION, life._TOKEN])
+def test_id_visibility(kind: str, malformed: str, final: str, monkeypatch: pytest.MonkeyPatch) -> None:
     name = NAMES[0]
     named = f"/{kind}s/{name}"
     exact = f"/{kind}s/{NETWORK_ID}"
     lookups: list[str] = []
-    lag = [Reply({})] * int(malformed) + [Reply(None, 404), Reply(None, 404)]
+    lag = [Reply({})] * int(malformed == "empty") + [Reply(None, 404), Reply(None, 404)]
 
     class Delayed(AllocationDaemon):
         def request(self, method: str, path: str, **kwargs: Any) -> Any:
@@ -508,14 +530,17 @@ def test_id_visibility(kind: str, malformed: bool, final: str, monkeypatch: pyte
             lookups.append(path)
             labels = self.objects[name]["labels"].copy()
             by_id = path == exact + "/json"
-            if by_id and lag:
+            observed = NAMES[1] if by_id and final == "conflict" else name
+            if malformed == ("id" if by_id else "name") and lookups.count(path) == 1:
+                observed = " tc"
+            elif by_id and lag:
                 return lag.pop(0)
             identity = "1" * 64 if by_id and final == "replacement" else NETWORK_ID
             if by_id and final in (life._SESSION, life._TOKEN):
                 labels[final] = "foreign"
             if kind == "network":
-                return Reply({"name": name, "id": identity, "labels": labels})
-            return Reply({"Name": name, "Id": identity, "Config": {"Labels": labels}})
+                return Reply({"name": observed, "id": identity, "labels": labels})
+            return Reply({"Name": observed, "Id": identity, "Config": {"Labels": labels}})
 
     api = Delayed(kind, ("lost", "success"))
     monkeypatch.setattr(life, "_new_name", iter(NAMES[:1]).__next__)
@@ -526,7 +551,7 @@ def test_id_visibility(kind: str, malformed: bool, final: str, monkeypatch: pyte
         api.ledger.create(kind, name if kind == "container" else None, {})
     (intent,) = api.ledger.intents
     assert not intent.identity
-    routes = [named] + [exact] * (len(lag) + 1)
+    routes = [named] * (1 + (malformed == "name")) + [exact] * (len(lag) + 1 + (malformed == "id"))
     if kind == "network" and final == "owned":
         routes.append(named)
     api.ledger.cleanup()
