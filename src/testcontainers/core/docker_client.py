@@ -29,7 +29,8 @@ from docker.models.containers import Container
 from docker.models.images import Image
 from typing_extensions import Unpack
 
-from testcontainers.core import utils
+from testcontainers.core import _podman, utils
+from testcontainers.core._podman_transport import PodmanError, PodmanUnsupportedError
 from testcontainers.core.auth import DockerAuthInfo, parse_docker_auth_config
 from testcontainers.core.config import ConnectionMode
 from testcontainers.core.config import testcontainers_config as c
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
     from typing import IO
 
     from docker._types import JSON, ContainerWeightDevice  # only exists in docker-stubs, not at runtime
-    from docker.models.containers import _RestartPolicy
+    from docker.api.container import _RestartPolicy
     from docker.models.images import _ContainerLimits
     from docker.models.networks import Network as DockerNetwork
     from docker.types import EndpointConfig
@@ -173,14 +174,27 @@ if TYPE_CHECKING:
 LOGGER = utils.setup_logger(__name__)
 
 
+def _native_run_output(native: _podman.PodmanContainer, stdout: bool, stderr: bool) -> bytes:
+    code = native.wait()["StatusCode"]
+    if code:
+        raise PodmanError(f"Podman container exited with status {code}")
+    return native.logs(stdout, stderr) if stdout or stderr else b""
+
+
 class DockerClient:
     """
     Thin wrapper around :class:`docker.DockerClient` for a more functional interface.
     """
 
     client: docker.DockerClient
+    _native: _podman.PodmanClient | None = None
 
     def __init__(self, **kwargs: Any) -> None:
+        if _podman.selected():
+            self._native = _podman.PodmanClient(**kwargs)
+            # Keep docker-py's existing type surface for callers using the default provider.
+            self.client = cast("docker.DockerClient", self._native)
+            return
         docker_host = get_docker_host()
 
         if docker_host:
@@ -247,6 +261,24 @@ class DockerClient:
         remove: bool = False,
         **kwargs: Unpack[_RunKwargs],
     ) -> Union[Container, bytes]:
+        if self._native:
+            if isinstance(environment, list) or (detach and remove):
+                raise PodmanUnsupportedError("Native run requires a mapping environment and no detached auto-removal")
+            native = self._native.create(image, command, environment, ports, labels, **kwargs)
+            try:
+                native.start()
+                if detach:
+                    return cast("Container", native)
+                output = _native_run_output(native, stdout, stderr)
+            except BaseException:
+                if remove:
+                    # Start may have succeeded even if the subsequent inspect failed.
+                    with contextlib.suppress(Exception):
+                        native.remove(force=True)
+                raise
+            if remove:
+                native.remove()
+            return output
         # If the user has specified a network, we'll assume the user knows best
         if "network" not in kwargs and not get_docker_host():
             # Otherwise we'll try to find the docker host for dind usage.
@@ -291,6 +323,8 @@ class DockerClient:
         **kwargs: Unpack[_RunKwargs],
     ) -> Container:
         """Create a container without starting it, pulling the image first if not present locally."""
+        if self._native:
+            return cast("Container", self._native.create(image, command, environment, ports, labels, **kwargs))
         if "network" not in kwargs and not get_docker_host():
             host_network = self.find_host_network()
             if host_network:
@@ -325,6 +359,8 @@ class DockerClient:
 
         :return: A tuple containing the image object and the build logs.
         """
+        if self._native:
+            return cast("tuple[Image, Iterator[JSON]]", self._native.build(path, tag, rm, **kwargs))
         image_object, image_logs = self.client.images.build(path=path, tag=tag, rm=rm, **kwargs)
 
         return image_object, image_logs
@@ -335,6 +371,8 @@ class DockerClient:
 
         :return: The network name if found, None if not set.
         """
+        if self._native:
+            return None
         # If we're docker in docker running on a custom network, we need to inherit the
         # network settings, so we can access the resulting container.
 
@@ -367,7 +405,11 @@ class DockerClient:
         """
         Lookup the public-facing port that is NAT-ed to :code:`port`.
         """
-        port_mappings = self.client.api.port(container_id, port)
+        if self._native:
+            ports = self._native.inspect(container_id)["NetworkSettings"]["Ports"] or {}
+            port_mappings = ports.get(str(port) if "/" in str(port) else f"{port}/tcp")
+        else:
+            port_mappings = self.client.api.port(container_id, port)
         if not port_mappings:
             raise ConnectionError(f"Port mapping for container {container_id} and port {port} is not available")
         return cast("str", port_mappings[0]["HostPort"])
@@ -376,6 +418,8 @@ class DockerClient:
         """
         Get the container with a given identifier.
         """
+        if self._native:
+            return self._native.inspect(container_id)
         containers = self.client.api.containers(all=True, filters={"id": container_id})
         if not containers:
             raise RuntimeError(f"Could not get container with id {container_id}")
@@ -394,6 +438,11 @@ class DockerClient:
         Get the name of the network this container runs on
         """
         container = self.get_container(container_id)
+        if self._native:
+            networks = container["NetworkSettings"].get("Networks") or {}
+            if len(networks) != 1:
+                raise PodmanUnsupportedError("Expected exactly one attached Podman bridge network")
+            return str(next(iter(networks)))
         name = str(container["HostConfig"]["NetworkMode"])
         if name == "default":
             return "bridge"
@@ -413,6 +462,8 @@ class DockerClient:
 
         See https://github.com/testcontainers/testcontainers-python/issues/475#issuecomment-2407250970
         """
+        if self._native:
+            return ConnectionMode.docker_host
         if c.connection_mode_override:
             return c.connection_mode_override
         localhosts = {"localhost", "127.0.0.1", "::1"}
@@ -433,6 +484,8 @@ class DockerClient:
         """
         Get the hostname or ip address of the docker host.
         """
+        if self._native:
+            return "127.0.0.1"
         host = c.tc_host_override
         if host:
             return host
@@ -471,11 +524,15 @@ class DockerClient:
         LOGGER.debug(f"logged in using {login_info}")
 
     def client_networks_create(self, name: str, param: dict[str, Any]) -> DockerNetwork:
+        if self._native:
+            return cast("DockerNetwork", self._native.network(name, **param))
         labels = create_labels("", param.get("labels"))
         return self.client.networks.create(name, **{**param, "labels": labels})
 
     def get_container_inspect_info(self, container_id: str) -> ContainerInspectInfo:
         """Get container inspect information with fresh data."""
+        if self._native:
+            return ContainerInspectInfo.from_dict(self._native.inspect(container_id))
         container = self.client.containers.get(container_id)
         return ContainerInspectInfo.from_dict(container.attrs)
 
@@ -527,7 +584,7 @@ def is_ssh_docker_host() -> bool:
 
 
 @functools.lru_cache(maxsize=1)
-def is_podman() -> bool:
+def _detect_compatible_podman() -> bool:
     """Detect whether the configured Docker daemon is actually Podman.
 
     The result is cached for the lifetime of the process: detection requires a
@@ -559,6 +616,19 @@ def is_podman() -> bool:
         return True
     # Fall back to scanning the Components array for older podman versions.
     return any("podman" in comp.get("Name", "").lower() for comp in version.get("Components") or [])
+
+
+class _PodmanDetection:
+    """Keep the legacy daemon cache separate from explicit provider selection."""
+
+    cache_clear = staticmethod(_detect_compatible_podman.cache_clear)
+    cache_info = staticmethod(_detect_compatible_podman.cache_info)
+
+    def __call__(self) -> bool:
+        return _podman.selected() or _detect_compatible_podman()
+
+
+is_podman = _PodmanDetection()
 
 
 def _sanitize_docker_host(docker_host: str) -> str:

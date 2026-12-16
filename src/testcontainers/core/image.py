@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 import docker.errors
 from typing_extensions import Self
 
+from testcontainers.core._podman import PodmanClient
+from testcontainers.core._podman_transport import PodmanUnsupportedError
 from testcontainers.core.docker_client import DockerClient
 from testcontainers.core.utils import setup_logger
 
@@ -62,6 +64,8 @@ class DockerImage:
     def build(self) -> Self:
         logger.info(f"Building image from {self.path}")
         docker_client = self.get_docker_client()
+        if isinstance(getattr(docker_client, "_native", None), PodmanClient) and self.clean_up:
+            raise PodmanUnsupportedError("Native Podman builds require clean_up=False to preserve shared images")
         self._image, self._logs = docker_client.build(
             path=str(self.path), tag=self.tag, dockerfile=self._dockerfile_path, nocache=self._no_cache, **self._kwargs
         )

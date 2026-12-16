@@ -3,7 +3,7 @@ name = "testcontainers"
 version = "4.15.0"  # auto-incremented by release-please
 description = "Python library for throwaway instances of anything that can run in a Docker container"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-file = ["LICENSE.txt"]
 
@@ -22,7 +22,6 @@ classifiers = [
   "Intended Audience :: Information Technology",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
@@ -35,10 +34,12 @@ classifiers = [
 ]
 dependencies = [
   "docker",
-  "urllib3",
+  "urllib3>=2.8.0",
+  "certifi>=2026.10.18",
   "wrapt",
   "typing-extensions",
   "python-dotenv",
+  "pyyaml>=6.0.3",
 ]
 
 [project.urls]
@@ -47,8 +48,8 @@ Repository = "https://github.com/testcontainers/testcontainers-python"
 "Issue Tracker" = "https://github.com/testcontainers/testcontainers-python/issues"
 
 [project.optional-dependencies]
-arangodb = ["python-arango>=8"]
-aws = ["boto3>=1", "httpx"]
+arangodb = ["python-arango>=8", "pyjwt>=2.14.0"]
+aws = ["boto3>=1", "httpx", "anyio>=4.14.2"]
 azurite = ["azure-storage-blob>=12"]
 cassandra = []
 clickhouse = ["clickhouse-driver"]
@@ -56,6 +57,7 @@ cosmosdb = ["azure-cosmos>=4"]
 cockroachdb = []
 cratedb = [
   "httpx",
+  "anyio>=4.14.2",
   "sqlalchemy-cratedb"
 ]
 db2 = [
@@ -65,40 +67,43 @@ db2 = [
 elasticsearch = []
 generic = [
   "httpx",
+  "anyio>=4.14.2",
   "redis>=7",
   "sqlalchemy",
 ]
-test_module_import = ["httpx"]
+test_module_import = ["httpx", "anyio>=4.14.2"]
 google = [
   "google-cloud-pubsub>=2",
   "google-cloud-datastore>=2",
+  "pyasn1>=0.6.5",
 ]
 influxdb = [
   "influxdb>=5",
   "influxdb-client>=1",
+  "msgpack>=1.2.3",
 ]
-k3s = ["kubernetes", "pyyaml>=6.0.3"]
+k3s = ["kubernetes", "pyyaml>=6.0.3", "aiohttp>=3.14.4", "oauthlib>=4.0.1"]
 kafka = []
-keycloak = ["python-keycloak>=6; python_version < '4.0'"]
+keycloak = ["python-keycloak>=6; python_version < '4.0'", "anyio>=4.14.2; python_version < '4.0'"]
 localstack = ["boto3>=1"]
 mailpit = ["cryptography"]
 memcached = []
 minio = ["minio>=7"]
 milvus = []
-mongodb = ["pymongo>=4"]
+mongodb = ["pymongo>=4.18.3", "dnspython>=2.9.2"]
 mqtt = []
 mssql = ["sqlalchemy", "pymssql>=2"]
 mysql = ["sqlalchemy", "pymysql[rsa]>=1"]
 nats = ["nats-py>=2"]
 neo4j = ["neo4j>=6"]
 nginx = []
-openfga = ["openfga-sdk"]
+openfga = ["openfga-sdk", "aiohttp>=3.14.4"]
 opensearch = ["opensearch-py>=3; python_version < '4.0'"]
 ollama = []
 oracle = ["sqlalchemy", "oracledb>=3"]
 oracle-free = ["sqlalchemy", "oracledb>=3"]
 postgres = []
-qdrant = ["qdrant-client>=1"]
+qdrant = ["qdrant-client>=1", "anyio>=4.14.2"]
 rabbitmq = ["pika>=1"]
 redis = ["redis>=7"]
 registry = ["bcrypt>=5"]
@@ -108,8 +113,8 @@ sftp = ["cryptography"]
 toxiproxy = []
 valkey = []
 vault = []
-weaviate = ["weaviate-client>=4"]
-chroma = ["chromadb-client>=1"]
+weaviate = ["weaviate-client>=4", "anyio>=4.14.2", "authlib>=1.9.1", "joserfc>=1.7.5"]
+chroma = ["chromadb-client>=1", "anyio>=4.14.2"]
 trino = ["trino"]
 
 # ---------- Dependency groups (uv-friendly; avoids tool lock-in for dev/test sets) ----------
@@ -136,8 +141,7 @@ test = [
   "sqlalchemy-cratedb",
   "paramiko>=4",
   "twine>=7.0.0",
-  "anyio>=4",
-  "tomli>=2.0; python_version < '3.11'", # required for pyproject.toml tests, TODO: remove once we drop py3.10 support
+  "anyio>=4.14.2",
   "pytest-xdist>=3.8.0",
 ]
 lint = [
@@ -145,18 +149,20 @@ lint = [
   "types-paramiko>=4",
   "ruff",
   "pre-commit>=4",
+  "virtualenv>=21.14.13",
+  "filelock>=4.2.1",
   "types-docker>=7.1.0.20260518",
   "boto3-stubs-lite[boto3]",
 ]
 docs = [
-  "sphinx>=8; python_version < '3.11'",
-  "sphinx>=9; python_version >= '3.11'",
+  "sphinx>=9",
   # TODO: Remove upper bounds of mkdocs and trust the locking/updating instead
   "mkdocs>=1.5.3,<2.0.0",
   "mkdocs-material>=9.5.0,<10.0.0",
   "mkdocs-markdownextradata-plugin>=0.2.6,<0.3.0",
   "mkdocs-codeinclude-plugin>=0.2.1,<0.3.0",
   "mkdocs-include-markdown-plugin>=7.1.8,<8.0.0",
+  "wcmatch>=11.2",
 ]
 dev = [
     {include-group = "test"},
@@ -239,6 +245,7 @@ concat = [
 ]
 
 [tool.ruff]
+# Keep Ruff's syntax modernization policy separate from the supported Python minimum.
 target-version = "py39"
 line-length = 120
 fix = true
@@ -295,7 +302,7 @@ strict = true
 parametrize-names-type = "csv"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 namespace_packages = true
 explicit_package_bases = true
 pretty = true

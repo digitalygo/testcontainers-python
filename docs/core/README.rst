@@ -18,6 +18,9 @@ Testcontainers Core
 
 .. autoclass:: testcontainers.core.transferable.Transferable
 
+.. automodule:: testcontainers.core.inspect
+    :members:
+
 .. raw:: html
 
     <hr>

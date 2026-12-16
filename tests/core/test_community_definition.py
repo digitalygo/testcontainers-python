@@ -3,12 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
-try:
-    import tomllib  # type: ignore[import-not-found]
-except ImportError:
-    import tomli as tomllib  # type: ignore[no-retyping, unused-ignore]
-
+import tomllib
 
 BASE_DIR = Path(__file__).parent.parent.parent.resolve()
 PYPROJECT_TOML = BASE_DIR / "pyproject.toml"

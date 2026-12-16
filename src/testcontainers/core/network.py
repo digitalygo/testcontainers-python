@@ -12,10 +12,12 @@
 #    under the License.
 import uuid
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from typing_extensions import Self
 
+from testcontainers.core import _podman
+from testcontainers.core._podman_transport import PodmanError
 from testcontainers.core.docker_client import DockerClient
 
 if TYPE_CHECKING:
@@ -30,10 +32,21 @@ class Network:
     def __init__(
         self, docker_client_kw: Optional[dict[str, Any]] = None, docker_network_kw: Optional[dict[str, Any]] = None
     ) -> None:
-        self.name = str(uuid.uuid4())
+        self._name = str(uuid.uuid4())
+        self._explicit_name = False
+        self._managed_live = False
         self._docker = DockerClient(**(docker_client_kw or {}))
         self._docker_network_kw = docker_network_kw or {}
         self._network: Optional[DockerNetwork] = None
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._explicit_name = True
+        self._name = value
 
     @property
     def _unwrap_network(self) -> "DockerNetwork":
@@ -53,9 +66,21 @@ class Network:
 
     def remove(self) -> None:
         self._unwrap_network.remove()
+        self._managed_live = False
 
     def create(self) -> Self:
-        self._network = self._docker.client_networks_create(self.name, self._docker_network_kw)
+        if self._managed_live:
+            raise PodmanError("Managed Podman network already exists")
+        native = getattr(self._docker, "_native", None)
+        if isinstance(native, _podman.PodmanClient) and not isinstance(self.name, str):
+            raise ValueError("Explicit Podman network names must be strings")
+        if isinstance(native, _podman.PodmanClient) and not self._explicit_name:
+            network = native.network(None, **self._docker_network_kw)
+            self._name = network.name
+            self._network = cast("DockerNetwork", network)
+            self._managed_live = True
+        else:
+            self._network = self._docker.client_networks_create(self.name, self._docker_network_kw)
         return self
 
     def __enter__(self) -> Self:

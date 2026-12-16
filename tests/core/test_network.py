@@ -14,22 +14,22 @@ NGINX_ALPINE_SLIM_IMAGE = "nginx:1.25.4-alpine-slim"
 def test_network_gets_created_and_cleaned_up():
     with Network() as network:
         docker = DockerClient()
-        networks_list = docker.client.networks.list(network.name)
+        networks_list = docker.client.networks.list(names=[network.name])
         assert networks_list[0].name == network.name
         assert networks_list[0].id == network.id
-    assert not docker.client.networks.list(network.name)
+    assert not docker.client.networks.list(names=[network.name])
 
 
 def test_network_create_wo_cm():
     network = Network()
     network.create()
     docker = DockerClient()
-    networks_list = docker.client.networks.list(network.name)
+    networks_list = docker.client.networks.list(names=[network.name])
     assert networks_list[0].name == network.name
     assert networks_list[0].id == network.id
 
     network.remove()
-    assert not docker.client.networks.list(network.name)
+    assert not docker.client.networks.list(names=[network.name])
 
 
 def test_network_create_errors():

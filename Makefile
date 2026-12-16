@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 
 
-PYTHON_VERSION ?= 3.10
+PYTHON_VERSION ?= 3.11
 IMAGE = testcontainers-python:${PYTHON_VERSION}
 
 COMMUNITY_MODULES = $(patsubst tests/community/%/,%,$(wildcard tests/community/*/))

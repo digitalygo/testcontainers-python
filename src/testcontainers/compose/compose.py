@@ -10,14 +10,19 @@ from re import split
 from subprocess import CalledProcessError, CompletedProcess
 from subprocess import run as subprocess_run
 from types import TracebackType
-from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, TypeVar, Union, cast
 
 from typing_extensions import Self
 
+from testcontainers.core import _podman
+from testcontainers.core._podman_transport import PodmanUnsupportedError
 from testcontainers.core.docker_client import DockerClient, get_docker_host_hostname, is_podman
 from testcontainers.core.exceptions import ContainerIsNotRunning, NoSuchPortExposed
 from testcontainers.core.inspect import ContainerInspectInfo, _ignore_properties
 from testcontainers.core.waiting_utils import WaitStrategy
+
+if TYPE_CHECKING:
+    from ._native import Project
 
 _WARNINGS = {"DOCKER_COMPOSE_GET_CONFIG": "get_config is experimental, see testcontainers/testcontainers-python#669"}
 
@@ -143,7 +148,11 @@ class ComposeContainer:
 
     def get_exposed_port(self, port: int) -> int:
         """Get the exposed port mapping for the given internal port."""
-        # Simplified implementation - wait strategies don't use this yet
+        if self._docker_compose and self._docker_compose._native:
+            published = self.get_publisher(by_port=port).PublishedPort
+            if published is None:
+                raise NoSuchPortExposed(str(port))
+            return published
         return port
 
     def get_logs(self) -> tuple[bytes, bytes]:
@@ -161,9 +170,11 @@ class ComposeContainer:
 
     def reload(self) -> None:
         """Reload container information for compatibility with wait strategies."""
-        # ComposeContainer doesn't need explicit reloading as it's fetched fresh
-        # each time through get_container(), but we need this method for compatibility
-        pass
+        if self._docker_compose and self._docker_compose._native:
+            current = self._docker_compose.get_container(self.Service, include_all=True)
+            if current.ID != self.ID:
+                raise ContainerIsNotRunning("Compose service identity changed")
+            self.State, self.Publishers = current.State, current.Publishers
 
     def get_container_info(self) -> Optional[ContainerInspectInfo]:
         """Get container information via docker inspect (lazy loaded).
@@ -177,6 +188,8 @@ class ComposeContainer:
         if not self._docker_compose or not self.ID:
             return None
 
+        if self._docker_compose._native:
+            raise PodmanUnsupportedError("Native Compose does not expose Docker inspect")
         try:
             docker_client = self._docker_compose._get_docker_client()
             self._cached_container_info = docker_client.get_container_inspect_info(self.ID)
@@ -263,6 +276,9 @@ class DockerCompose:
     _wait_strategies: Optional[dict[str, Any]] = field(default=None, init=False, repr=False)
     _docker_client: Optional[DockerClient] = field(default=None, init=False, repr=False)
 
+    _native: bool = field(default_factory=_podman.selected, init=False, repr=False, compare=False)
+    _project: Optional["Project"] = field(default=None, init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         if isinstance(self.compose_file_name, str):
             self.compose_file_name = [self.compose_file_name]
@@ -270,6 +286,9 @@ class DockerCompose:
             self.env_file = [self.env_file]
 
     def __enter__(self) -> Self:
+        if self._native:
+            self.start()
+            return self
         try:
             self.start()
             return self
@@ -293,6 +312,8 @@ class DockerCompose:
 
     @cached_property
     def compose_command_property(self) -> list[str]:
+        if self._native or _podman.selected():
+            raise PodmanUnsupportedError("Native Compose does not support CLI commands")
         binary = self.docker_command_path or _default_compose_binary()
         docker_compose_cmd = [binary, "compose"]
         if self.compose_file_name:
@@ -319,6 +340,24 @@ class DockerCompose:
         """
         Starts the docker compose environment.
         """
+        if self._native:
+            from ._native import Project
+
+            if self._project is not None:
+                raise RuntimeError("Native Compose project already active")
+            try:
+                self._project = Project()
+                self._project.start(self)
+            except BaseException as exc:
+                try:
+                    self.stop()
+                except BaseException as cleanup:
+                    exc.add_note(f"Native Compose rollback failed: {cleanup}")
+                raise
+            return
+        self._start_cli()
+
+    def _start_cli(self) -> None:
         base_cmd = self.compose_command_property or []
 
         # pull means running a separate command before starting
@@ -356,6 +395,13 @@ class DockerCompose:
         """
         Stops the docker compose environment.
         """
+        if self._native:
+            if down is not True:
+                raise PodmanUnsupportedError("Native Compose requires full teardown")
+            if self._project is not None:
+                self._project.close()
+                self._project = None
+            return
         down_cmd = self.compose_command_property[:]
         if down:
             down_cmd += ["down", "--volumes"]
@@ -377,6 +423,8 @@ class DockerCompose:
             str: stdout: Standard output stream.
             str: stderr: Standard error stream.
         """
+        if self._native:
+            raise PodmanUnsupportedError("Native Compose does not support logs")
         logs_cmd = [*self.compose_command_property, "logs", *services]
 
         result = self._run_command(cmd=logs_cmd)
@@ -399,6 +447,8 @@ class DockerCompose:
             Compose file
 
         """
+        if self._native:
+            raise PodmanUnsupportedError("Native Compose does not support get_config")
         if "DOCKER_COMPOSE_GET_CONFIG" in _WARNINGS:
             warning(_WARNINGS.pop("DOCKER_COMPOSE_GET_CONFIG"))
         config_cmd = [*self.compose_command_property, "config", "--format", "json"]
@@ -422,6 +472,8 @@ class DockerCompose:
 
         """
 
+        if self._native:
+            return self._project.snapshots(self, include_all) if self._project else []
         cmd = [*self.compose_command_property, "ps", "--format", "json"]
         if include_all:
             cmd = [*cmd, "-a"]
@@ -490,6 +542,8 @@ class DockerCompose:
             str: stderr: Standard error stream.
             int: exit_code: The command's exit code.
         """
+        if self._native:
+            raise PodmanUnsupportedError("Native Compose does not support exec")
         if not service_name:
             service_name = self.get_container().Service
         assert service_name
@@ -503,6 +557,8 @@ class DockerCompose:
         cmd: Union[str, list[str]],
         context: Optional[str] = None,
     ) -> CompletedProcess[bytes]:
+        if self._native or _podman.selected():
+            raise PodmanUnsupportedError("Native Compose does not support CLI commands")
         context = context or str(self.context)
         try:
             return subprocess_run(
