@@ -1,0 +1,40 @@
+name: Rootless Podman databases
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  database:
+    name: ${{ matrix.database }} / native rootless Podman
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [redis, postgres]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'redis>=6,<9' 'psycopg[binary]>=3.2,<4'
+      - run: python -m pip install .
+      - name: Set up Podman 5.4.2
+        shell: bash
+        run: bash .github/scripts/rootless-databases/setup-podman.sh
+      - name: Test authenticated reads, writes and cleanup
+        env:
+          TC_DB_KIND: ${{ matrix.database }}
+        run: bash .github/scripts/rootless-databases/run.sh
