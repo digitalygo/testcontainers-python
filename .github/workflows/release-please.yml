@@ -5,11 +5,11 @@ env:
   UV_NO_EDITABLE: "1"  # test the build package, not the dev installation
 
 on:
-  push:
-    branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     outputs:
       release_created: ${{ steps.track-release.outputs.release_created }}
