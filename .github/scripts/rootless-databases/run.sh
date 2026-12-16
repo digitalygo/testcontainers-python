@@ -10,7 +10,7 @@ service_pid=
 
 podman_args=(--root "$job/graph" --runroot "$job/runroot" --tmpdir "$job/podman-tmp" --cgroup-manager=cgroupfs)
 pod() {
-  env -u CONTAINER_HOST podman "${podman_args[@]}" "$@"
+  env -u CONTAINER_HOST "$TC_PODMAN_BIN" "${podman_args[@]}" "$@"
 }
 
 cleanup() {
@@ -31,7 +31,7 @@ trap 'exit 143' TERM
 
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE CONTAINER_HOST
 test "$(id -u)" -ne 0
-test "$(podman --version)" = "podman version 5.4.2"
+test "$("$TC_PODMAN_BIN" --version)" = "podman version 5.4.2"
 cat > "$job/containers.conf" <<EOF
 [engine]
 runtime = "crun"
@@ -48,7 +48,7 @@ EOF
 export CONTAINERS_CONF_OVERRIDE="$job/containers.conf"
 test "$(pod info --format '{{.Host.Security.Rootless}}')" = true
 
-(umask 077; exec env -u CONTAINER_HOST podman "${podman_args[@]}" system service --time=0 "$url") > "$job/service.log" 2>&1 &
+(umask 077; exec env -u CONTAINER_HOST "$TC_PODMAN_BIN" "${podman_args[@]}" system service --time=0 "$url") > "$job/service.log" 2>&1 &
 service_pid=$!
 for ((i = 0; i < 100; i++)); do
   if [[ -S "$socket" ]] && curl --silent --fail --unix-socket "$socket" \

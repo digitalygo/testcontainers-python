@@ -13,7 +13,9 @@ curl --fail --silent --show-error --location --retry 3 "$url" --output "$work/po
 printf '%s  %s\n' 3c6f75a3dbbba9126ce98012b0b33b5b0d3c4509c9c44ae7c9ec9a3da2ecd433 "$work/podman.tar.gz" | sha256sum --check
 tar --extract --gzip --file "$work/podman.tar.gz" --directory "$work" --no-same-owner --no-same-permissions
 prefix="$work/podman-linux-amd64/usr/local"
-printf '%s\n' "$prefix/bin" >> "$GITHUB_PATH"
+# Use the distro executable path covered by the runner's Podman AppArmor profile.
+sudo install -m 0755 "$prefix/bin/podman" /usr/bin/podman
+printf 'TC_PODMAN_BIN=/usr/bin/podman\n' >> "$GITHUB_ENV"
 printf 'TC_PODMAN_HELPER_DIR=%s\n' "$prefix/lib/podman" >> "$GITHUB_ENV"
 printf 'TC_PODMAN_OCI_RUNTIME=%s\n' "$(command -v crun)" >> "$GITHUB_ENV"
-test "$("$prefix/bin/podman" --version)" = "podman version 5.4.2"
+test "$(/usr/bin/podman --version)" = "podman version 5.4.2"
