@@ -34,12 +34,12 @@ test "$(id -u)" -ne 0
 test "$("$TC_PODMAN_BIN" --version)" = "podman version 5.4.2"
 cat > "$job/containers.conf" <<EOF
 [engine]
-runtime = "crun"
+runtime = "runc"
 helper_binaries_dir = ["$TC_PODMAN_HELPER_DIR", "/usr/lib/podman", "/usr/libexec/podman"]
 conmon_path = ["$TC_PODMAN_HELPER_DIR/conmon"]
 
 [engine.runtimes]
-crun = ["$TC_PODMAN_OCI_RUNTIME"]
+runc = ["$TC_PODMAN_OCI_RUNTIME"]
 
 [network]
 network_backend = "netavark"

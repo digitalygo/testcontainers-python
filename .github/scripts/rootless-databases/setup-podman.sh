@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-if ! command -v slirp4netns >/dev/null || ! command -v crun >/dev/null || ! command -v newuidmap >/dev/null; then
+if ! command -v slirp4netns >/dev/null || ! command -v runc >/dev/null || ! command -v newuidmap >/dev/null; then
   sudo apt-get update
-  sudo apt-get install -y --no-install-recommends slirp4netns crun uidmap
+  sudo apt-get install -y --no-install-recommends slirp4netns runc uidmap
 fi
 
 work=$(mktemp -d "$RUNNER_TEMP/tc-podman.XXXXXXXX")
@@ -17,5 +17,6 @@ prefix="$work/podman-linux-amd64/usr/local"
 sudo install -m 0755 "$prefix/bin/podman" /usr/bin/podman
 printf 'TC_PODMAN_BIN=/usr/bin/podman\n' >> "$GITHUB_ENV"
 printf 'TC_PODMAN_HELPER_DIR=%s\n' "$prefix/lib/podman" >> "$GITHUB_ENV"
-printf 'TC_PODMAN_OCI_RUNTIME=%s\n' "$(command -v crun)" >> "$GITHUB_ENV"
+printf 'TC_PODMAN_OCI_RUNTIME=%s\n' "$(command -v runc)" >> "$GITHUB_ENV"
 test "$(/usr/bin/podman --version)" = "podman version 5.4.2"
+runc --version
