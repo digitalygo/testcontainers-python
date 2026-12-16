@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 tests="$PWD/.github/scripts/rootless-databases"
-job=$(mktemp -d "${RUNNER_TEMP:-/tmp}/testcontainers-db.XXXXXXXX")
+job=$(mktemp -d "/tmp/tc-db.XXXXXXXX")
 install -dm 700 "$job/socket" "$job/podman-tmp"
 socket="$job/socket/podman.sock"
 url="unix://$socket"
