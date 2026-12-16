@@ -28,13 +28,9 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install 'redis>=6,<9' 'psycopg[binary]>=3.2,<4'
       - run: python -m pip install .
-      - name: Install rootless networking if needed
+      - name: Set up Podman 5.4.2
         shell: bash
-        run: |
-          if ! command -v podman >/dev/null || ! command -v slirp4netns >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends podman slirp4netns uidmap
-          fi
+        run: bash .github/scripts/rootless-databases/setup-podman.sh
       - name: Test authenticated reads, writes and cleanup
         env:
           TC_DB_KIND: ${{ matrix.database }}

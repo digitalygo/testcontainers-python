@@ -31,18 +31,28 @@ trap 'exit 143' TERM
 
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE CONTAINER_HOST
 test "$(id -u)" -ne 0
-test "$(pod info --format '{{.Host.Security.Rootless}}')" = true
+test "$(podman --version)" = "podman version 5.4.2"
+cat > "$job/containers.conf" <<EOF
+[engine]
+runtime = "crun"
+helper_binaries_dir = ["$TC_PODMAN_HELPER_DIR", "/usr/lib/podman", "/usr/libexec/podman"]
+conmon_path = ["$TC_PODMAN_HELPER_DIR/conmon"]
 
-if (( $(podman --version | awk '{split($3, v, "."); print v[1]}') >= 5 )); then
-  printf '[network]\ndefault_rootless_network_cmd = "slirp4netns"\n' > "$job/containers.conf"
-  export CONTAINERS_CONF_OVERRIDE="$job/containers.conf"
-fi
+[engine.runtimes]
+crun = ["$TC_PODMAN_OCI_RUNTIME"]
+
+[network]
+network_backend = "netavark"
+default_rootless_network_cmd = "slirp4netns"
+EOF
+export CONTAINERS_CONF_OVERRIDE="$job/containers.conf"
+test "$(pod info --format '{{.Host.Security.Rootless}}')" = true
 
 (umask 077; exec env -u CONTAINER_HOST podman "${podman_args[@]}" system service --time=0 "$url") > "$job/service.log" 2>&1 &
 service_pid=$!
 for ((i = 0; i < 100; i++)); do
   if [[ -S "$socket" ]] && curl --silent --fail --unix-socket "$socket" \
-    http://localhost/v4.0.0/libpod/info --output "$job/info.json"; then
+    http://localhost/v5.4.2/libpod/info --output "$job/info.json"; then
     break
   fi
   sleep 0.1
@@ -55,7 +65,9 @@ python - "$job/info.json" <<'PY'
 import json
 import sys
 with open(sys.argv[1]) as info:
-    assert json.load(info)["host"]["security"]["rootless"] is True
+    reported = json.load(info)
+    assert reported["host"]["security"]["rootless"] is True
+    assert reported["version"]["Version"] == reported["version"]["APIVersion"] == "5.4.2"
 PY
 chmod 600 "$socket"
 

@@ -15,7 +15,7 @@ response = subprocess.check_output(
     [
         "curl", "--fail", "--silent", "--show-error", "--max-time", "5",
         "--unix-socket", socket_url.removeprefix("unix://"),
-        f"http://localhost/v4.0.0/libpod/containers/{name}/json",
+        f"http://localhost/v5.4.2/libpod/containers/{name}/json",
     ],
 )
 state = json.loads(response)["State"]
