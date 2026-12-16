@@ -1,7 +1,26 @@
-import os,sys,time
+import json
+import os
+import subprocess
+import sys
+import time
+from urllib.parse import quote
 import redis,psycopg
 kind,port=sys.argv[1:]; port=int(port); secret=os.environ['TC_DB_SECRET']
 assert 1023 < port < 65536
+socket_url = os.environ["CONTAINER_HOST"]
+if not socket_url.startswith("unix:///"):
+    raise RuntimeError("The test requires its private rootless Libpod socket")
+name = quote(os.environ["TC_DB_NAME"], safe="")
+response = subprocess.check_output(
+    [
+        "curl", "--fail", "--silent", "--show-error", "--max-time", "5",
+        "--unix-socket", socket_url.removeprefix("unix://"),
+        f"http://localhost/v4.0.0/libpod/containers/{name}/json",
+    ],
+)
+state = json.loads(response)["State"]
+if state["Running"] is not True:
+    raise RuntimeError("The SDK did not start the database in the private Libpod store")
 deadline=time.monotonic()+70
 while True:
     try:
@@ -17,7 +36,7 @@ while True:
                 assert c.execute('SELECT val FROM smoke').fetchone()==('actual-value',)
         else:
             raise ValueError(kind)
-        print(f'PASS {kind}: authenticated read/write via mapped localhost port',flush=True)
+        print(f'PASS {kind}: private Libpod container; authenticated read/write via mapped localhost port',flush=True)
         break
     except (redis.ConnectionError,redis.TimeoutError,psycopg.OperationalError) as e:
         if time.monotonic()>=deadline:
